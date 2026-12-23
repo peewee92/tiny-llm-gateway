@@ -23,8 +23,8 @@ jobs:
       PGPASSWORD: ci-fixture
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.26.x'
       - run: go vet ./...
