@@ -1,5 +1,6 @@
 """Run real JobLens backend routes against a loopback gateway and HTTP fixture."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -76,6 +77,31 @@ def ready(client, process):
     raise RuntimeError("gateway did not become ready")
 
 
+@contextmanager
+def joblens_http(application):
+    from uvicorn import Config, Server
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        server = Server(Config(application, log_level="warning", access_log=False))
+        worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started:
+                if not worker.is_alive() or time.monotonic() >= deadline:
+                    raise RuntimeError("JobLens HTTP server did not start")
+                time.sleep(0.05)
+            with httpx.Client(base_url=base, trust_env=False) as client:
+                yield client
+        finally:
+            server.should_exit = True
+            worker.join(timeout=8)
+            if worker.is_alive():
+                raise RuntimeError("JobLens HTTP server did not stop")
+
+
 def verify_joblens(backend, directory, url, token):
     env_prefixes = ("OPENAI_", "REQUIREMENT_", "PROFILE_", "SEMANTIC_", "BYOK_", "CAREER_", "JOBLENS_")
     for key in tuple(os.environ):
@@ -97,8 +123,7 @@ def verify_joblens(backend, directory, url, token):
     command.upgrade(cfg, "head")
 
     from app.main import create_app
-    from fastapi.testclient import TestClient
-    with TestClient(create_app(enable_local_capture=False), follow_redirects=False) as app:
+    with joblens_http(create_app(enable_local_capture=False)) as app:
         def api(method, path, **kwargs):
             resp = app.request(method, "/api/v1" + path, **kwargs)
             if not resp.is_success:
@@ -160,7 +185,7 @@ def main():
                     assert len(ledger) == 2 and all(x["request_id"] == row["request_id"] for x in ledger)
                     assert [(x["entry_type"], x["delta"]) for x in ledger] == [("settle", 3), ("hold", -5)]
                     assert summary["credit_balance"] == 9998 and summary["known_prompt_tokens"] == 0
-                    print("PASS evidence=exact joblens_attempts=1 upstream_http_calls=1 hold=-5 settle=+3 balance=9998")
+                    print("PASS evidence=exact joblens_transport=loopback_http joblens_attempts=1 upstream_http_calls=1 hold=-5 settle=+3 balance=9998")
             finally:
                 server.terminate()
                 try:
