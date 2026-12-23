@@ -1,14 +1,11 @@
+# Public mock acceptance only; the two independent stores are configured separately.
 services:
   - type: web
     name: tiny-llm-gateway
     runtime: docker
-    plan: starter
+    plan: free
     autoDeployTrigger: "off"
     healthCheckPath: /readyz
-    disk:
-      name: single-instance
-      mountPath: /var/deploy
-      sizeGB: 1
     envVars:
       - key: UPSTREAM_MODE
         value: mock
