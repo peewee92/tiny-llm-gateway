@@ -7,12 +7,20 @@
 3. 用装有 Playwright 的独立 Python 测试环境执行 `python -m playwright install chromium` 和 `python scripts/browser_acceptance.py`。这是浏览器测试，不是应用依赖。
 4. 在独立 PostgreSQL 数据库用 [JobLens 联调脚本](joblens-integration.md) 重跑业务核验，默认只用模拟模型。
 
+## 免费云端验收
+
+在 Render 新建 Blueprint 时把配置路径设为 `deploy/render.free.yaml`。它只创建免费的网关实例；PostgreSQL 和 Redis 仍是专用的独立实例，不复用 JobLens 资源。建议 Neon + Upstash。首次部署使用最新通过 CI 的提交。关闭 Blueprint 自动同步和服务自动部署，应用配置只手动更新。
+
+免费实例空闲后会休眠，不支持挂盘。由于网关启动需要独占 PostgreSQL 锁，不能在旧实例运行时直接滚动更新；安排短暂维护窗口，先停止旧实例，再部署新版本。验收阶段如需验证恢复，不要把会拉起并行实例的“重启”按钮当作先停后启；也可以等待实例自然休眠后访问，并确认日志出现新进程及旧会话余额保留。不要用持续探活阻止免费实例休眠。
+
 ## 云端门槛
 
 1. 在 GitHub 确认本次提交的 CI 全绿。首次创建 Render Blueprint 前确认；之后也只晋级验证通过的提交。
 2. 准备独立的 PostgreSQL 与 Redis，不能接本地库或 JobLens 业务库。可选 Neon PostgreSQL 的**直连**连接串（保留 TLS；不用事务池）和 Upstash Redis 的**原生 TCP/TLS** 连接串（不用 REST API）。连接串仅填写到 Render 密钥配置，不提交至 GitHub，不写入报告。
-3. 审核费用后用仓库的 `render.yaml`。网关以 PostgreSQL 会话锁保证单实例恢复；Render 使用带盘单实例、先停旧再启新，会有短暂中断。盘不保存数据库，只约束部署方式。保持三个初始化密钥不变，确认 `UPSTREAM_MODE=mock` 且不配置外部模拟或真实上游。
+3. 如果需要常驻，审核费用后用仓库的 `render.yaml`。网关以 PostgreSQL 会话锁保证单实例恢复；Render 使用带盘单实例、先停旧再启新，会有短暂中断。盘不保存数据库，只约束部署方式。保持三个初始化密钥不变，确认 `UPSTREAM_MODE=mock` 且不配置外部模拟或真实上游。
 4. 先验证 `/healthz`、`/readyz`，再以 `python scripts/browser_acceptance.py --url <验收地址>` 验证公开模拟站。重启单实例并检查就绪及旧会话余额。外部依赖与浏览器验证通过后，才公布链接。
 5. 回滚时部署上一个有效提交，连接串和密钥不变，不把数据指回其他业务库，也不执行降级迁移。
 
 参考：[Render Blueprint 规范](https://render.com/docs/blueprint-spec)、[持久磁盘与部署切换](https://render.com/docs/disks)。
+
+免费实例限制见 [Render 免费部署说明](https://render.com/docs/free)。
