@@ -4,7 +4,7 @@
 
 1. `docker compose up --build -d --wait`，检查 `/healthz`、`/readyz`。
 2. 加载本地 `.env`，设置 `TEST_DATABASE_URL="$DATABASE_URL"` 和 `TEST_REDIS_URL="$REDIS_URL"`；执行 `go vet ./...`、`go test -race -count=1 ./...`。测试只建临时 PostgreSQL 模式，不清空应用数据。
-3. 用装有 Playwright 的独立 Python 测试环境执行 `python -m playwright install chromium` 和 `python scripts/browser_acceptance.py`。这是浏览器测试，不是应用依赖。
+3. 用装有 Playwright 的独立 Python 测试环境执行 `python -m playwright install chromium` 和 `python scripts/browser_acceptance.py`。这是浏览器测试，不是应用依赖。GitHub CI 也会用临时 Compose 栈自动执行同一套用例。
 4. 在独立 PostgreSQL 数据库用 [JobLens 联调脚本](joblens-integration.md) 重跑业务核验，默认只用模拟模型。
 
 ## 免费云端验收
