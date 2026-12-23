@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: tiny-llm-gateway
+    runtime: docker
+    plan: starter
+    autoDeployTrigger: "off"
+    healthCheckPath: /readyz
+    disk:
+      name: single-instance
+      mountPath: /var/deploy
+      sizeGB: 1
+    envVars:
+      - key: UPSTREAM_MODE
+        value: mock
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: SEED_DEMO_KEY
+        generateValue: true
+      - key: SEED_EVAL_V1_KEY
+        generateValue: true
+      - key: SEED_EVAL_V2_KEY
+        generateValue: true

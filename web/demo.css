@@ -1,0 +1,18 @@
+:root{color-scheme:dark;background:#10172a;color:#eff3fa;font:16px/1.6 system-ui,sans-serif}
+*{box-sizing:border-box}
+main{max-width:860px;margin:auto;padding:2rem 1rem 3rem}
+.eyebrow{font-size:.8rem;letter-spacing:.15em;color:#89efc8;font-weight:700}
+h1{font-size:clamp(2rem,6vw,3rem);line-height:1.15;margin:.25rem 0}
+h2{font-size:1.2rem;margin:0 0 .8rem}
+header>p:last-child,small,label,.balance span{color:#b6c3d8}
+.balance,.card{border:1px solid #35425c;border-radius:.8rem;background:#172138;padding:1.15rem;margin:1rem 0}
+.balance{display:flex;flex-wrap:wrap;gap:1.3rem;align-items:center}
+.balance>div{flex:1 0 8rem}.balance strong,.balance small{display:block}.balance strong{font-size:1.5rem}
+textarea,pre{background:#0d1526;color:#edf3fb;border:1px solid #394762;border-radius:.5rem;padding:.7rem;width:100%}
+textarea{display:block;font:inherit;resize:vertical}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto;min-height:3rem;margin-bottom:0}
+.actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:.75rem}
+button{font:inherit;cursor:pointer;background:#283954;color:#edf3fb;border:1px solid #526783;border-radius:.5rem;padding:.42rem .72rem}
+button.primary{background:#88efca;color:#0b2b24;border-color:#88efca;font-weight:700}
+button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,textarea:focus-visible{outline:2px solid #88efca;outline-offset:2px}
+#status{min-height:1.6rem;color:#cff9ef}

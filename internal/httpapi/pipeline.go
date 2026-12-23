@@ -1,0 +1,377 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"tiny-llm-gateway/internal/moderation"
+	"tiny-llm-gateway/internal/ratelimit"
+	"tiny-llm-gateway/internal/store"
+	"tiny-llm-gateway/internal/upstream"
+)
+
+// Only the caller supplies the dispatch implementation. No credentials or
+// arbitrary client headers cross this boundary.
+type dispatch struct {
+	RequestID, Scenario    string
+	Body                   []byte
+	Mock, Degraded, Stream bool
+}
+
+type pipeline struct {
+	store             *store.Store
+	guard             *ratelimit.Guard
+	filter            *moderation.Filter
+	mock              bool
+	primary, fallback attempt
+	send              func(context.Context, dispatch) store.Outcome
+}
+
+type attempt func(context.Context, dispatch, func([]byte) error) (store.Outcome, error)
+
+type result struct {
+	store.Outcome
+	reason   string
+	replay   bool
+	streamed bool
+}
+
+func failed(status int, code string) result {
+	return result{Outcome: store.Outcome{Status: status, Code: code}}
+}
+
+func unavailableResult() result { return failed(503, "service_unavailable") }
+
+func replayResult(replay *store.Replay, err error) result {
+	switch {
+	case errors.Is(err, store.ErrInProgress), errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrUnavailable):
+		return failed(409, err.Error())
+	case err != nil || replay == nil:
+		return unavailableResult()
+	}
+	return result{Outcome: store.Outcome{Status: 200, Body: replay.Body}, replay: true}
+}
+
+func (p *pipeline) serve(w http.ResponseWriter, r *http.Request, key store.Key) {
+	h := w.Header()
+	h.Set("X-Gateway-Upstream", "none")
+	h.Set("X-Gateway-Attempts", "0")
+	h.Set("X-Gateway-Mode", "real")
+	if p.mock {
+		h.Set("X-Gateway-Mode", "mock")
+	}
+	out := p.execute(w, r, key)
+	if out.streamed {
+		if out.Status == 200 && r.Context().Err() == nil {
+			_ = writeEvent(w, []byte("[DONE]"))
+		}
+		return
+	}
+	if r.Context().Err() != nil || out.Status == 499 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if b, err := p.store.Balance(ctx, key.ID); err == nil {
+		h.Set("X-Credits-Remaining", strconv.FormatInt(b, 10))
+	}
+	if out.replay {
+		h.Set("X-Idempotency-Replayed", "true")
+	}
+	if out.Code != "" {
+		details := map[string]string{}
+		if out.reason != "" {
+			details["reason"] = out.reason
+		}
+		failureDetails(w, out.Status, out.Code, errorText(out.Code), details)
+		return
+	}
+	h.Set("Content-Type", "application/json")
+	w.WriteHeader(out.Status)
+	_, _ = w.Write(out.Body)
+}
+
+func errorText(code string) string {
+	switch code {
+	case "content_blocked":
+		return "请求内容命中拦截规则。"
+	case "insufficient_credits":
+		return "可用积分不足 5 分。"
+	case "rate_limited":
+		return "请求超过分钟或日额度。"
+	case "invalid_request":
+		return "请求格式或参数无效。"
+	case "request_too_large":
+		return "请求超过 1 MiB。"
+	case "idempotency_in_progress":
+		return "同一请求正在处理。"
+	case "idempotency_conflict":
+		return "幂等键已用于其他请求内容。"
+	case "idempotency_unavailable":
+		return "历史请求没有可重放的结果。"
+	case "upstream_error":
+		return "上游请求失败。"
+	default:
+		return "服务暂不可用。"
+	}
+}
+
+func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key) result {
+	start := time.Now()
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	var large *http.MaxBytesError
+	if errors.As(err, &large) {
+		return failed(413, "request_too_large")
+	}
+	if err != nil {
+		return failed(400, "invalid_request")
+	}
+	h := w.Header()
+	scenario, idem := r.Header.Get("X-Mock-Scenario"), r.Header.Get("Idempotency-Key")
+	req, err := parsePayload(raw, h.Get("X-Gateway-Mode"), scenario)
+	if err != nil || len(r.Header.Values("Idempotency-Key")) > 1 ||
+		(r.Header.Values("Idempotency-Key") != nil && (req.stream || !validIdempotency.MatchString(idem))) ||
+		len(r.Header.Values("X-Mock-Scenario")) > 1 ||
+		(scenario != "" && (!p.mock || (scenario != "primary_429" && scenario != "primary_503" && scenario != "slow_stream"))) {
+		return failed(400, "invalid_request")
+	}
+	if scenario == "slow_stream" && !req.stream {
+		return failed(400, "invalid_request")
+	}
+	var unique [16]byte
+	if _, err := rand.Read(unique[:]); err != nil {
+		return unavailableResult()
+	}
+	row := store.Request{KeyID: key.ID, ID: hex.EncodeToString(unique[:]), Model: req.model,
+		Stream: req.stream, IdempotencyKey: idem, Fingerprint: req.fingerprint}
+	if idem == "" {
+		row.Fingerprint = ""
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if key.ExpiresAt != nil {
+		ok, err := p.guard.AllowGlobal(ctx, "chat", 200)
+		if err != nil {
+			return unavailableResult()
+		}
+		if !ok {
+			h.Set("Retry-After", "60")
+			out := failed(429, "rate_limited")
+			out.reason = "global"
+			return out
+		}
+	}
+	ticket, err := p.guard.Reserve(ctx, key, row.ID, 1, p.mock, time.Now())
+	if err != nil {
+		return unavailableResult()
+	}
+	sent := false
+	defer func() {
+		if sent {
+			return
+		}
+		clean, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		if err := ticket.Release(clean); err != nil {
+			slog.Warn("quota_release_failed", "request_id", row.ID)
+		}
+	}()
+	h.Set("X-RateLimit-Limit", strconv.Itoa(key.RPMLimit))
+	h.Set("X-RateLimit-Remaining", strconv.FormatInt(ticket.Remaining, 10))
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(ticket.Reset, 10))
+	reject := func(status int, code, reason string) result {
+		if err := p.store.Reject(ctx, row, status, code, time.Since(start).Milliseconds()); err != nil {
+			return unavailableResult()
+		}
+		return result{Outcome: store.Outcome{Status: status, Code: code}, reason: reason}
+	}
+	if ticket.RPMFull {
+		h.Set("Retry-After", strconv.FormatInt(ticket.RetryAfter, 10))
+		return reject(429, "rate_limited", "rpm")
+	}
+	if p.filter.Blocked(req.messages) {
+		return reject(400, "content_blocked", "")
+	}
+	free := ticket.DayFull && p.mock && key.OnQuotaExceeded == "fallback_mock"
+	if ticket.DayFull && !free {
+		if idem != "" {
+			replay, err := p.store.LookupReplay(ctx, row)
+			if !errors.Is(err, sql.ErrNoRows) {
+				return replayResult(replay, err)
+			}
+		}
+		return reject(429, "rate_limited", "daily_quota")
+	}
+	replay, err := p.store.Claim(ctx, row)
+	if err != nil || replay != nil {
+		return replayResult(replay, err)
+	}
+
+	finish := func(out result) result {
+		clean, stop := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+		defer stop()
+		out.LatencyMS = time.Since(start).Milliseconds()
+		if _, err := p.store.Complete(clean, key.ID, row.ID, out.Outcome); err != nil {
+			slog.Error("request_completion_failed", "request_id", row.ID)
+			return unavailableResult()
+		}
+		return out
+	}
+	var snapshot int64
+	if !free {
+		snapshot, err = p.store.HoldCredits(ctx, key.ID, row.ID, store.DefaultHold)
+		if errors.Is(err, store.ErrInsufficientCredits) {
+			return finish(failed(402, "insufficient_credits"))
+		}
+		if err != nil {
+			return finish(unavailableResult())
+		}
+	}
+	now := time.Now()
+	if !free && ticket.Confirm(ctx, now) != nil {
+		return finish(unavailableResult())
+	}
+	if err := p.store.MarkDispatch(ctx, key.ID, row.ID, 1, now, p.mock, free); err != nil {
+		return finish(unavailableResult())
+	}
+	sent = true
+	cancel() // The admission deadline must never truncate an upstream stream.
+	h.Set("X-Gateway-Attempts", "1")
+	h.Set("X-Gateway-Upstream", "primary")
+	if p.mock {
+		h.Set("X-Gateway-Upstream", "mock-primary")
+	}
+	if free {
+		h.Set("X-Gateway-Mode", "quota_fallback_mock")
+		h.Set("X-Gateway-Degraded", "quota_fallback_mock")
+		h.Set("X-Gateway-Upstream", "mock-degraded")
+	}
+	d := dispatch{RequestID: row.ID, Body: raw, Scenario: scenario, Mock: p.mock, Degraded: free, Stream: req.stream}
+	if free {
+		snapshot, _ = p.store.Balance(r.Context(), key.ID)
+	}
+	streamed, disconnected := false, false
+	emit := func(data []byte) error {
+		if p.mock && scenario == "slow_stream" && streamed {
+			wait := time.NewTimer(1500 * time.Millisecond)
+			defer wait.Stop()
+			select {
+			case <-r.Context().Done():
+				return r.Context().Err()
+			case <-wait.C:
+			}
+		}
+		if !streamed {
+			h.Set("Content-Type", "text/event-stream")
+			h.Set("Cache-Control", "no-cache, no-store")
+			h.Set("X-Accel-Buffering", "no")
+			h.Set("X-Credits-Remaining", strconv.FormatInt(snapshot, 10))
+			streamed = true
+		}
+		err := writeEvent(w, data)
+		if err != nil {
+			disconnected = true
+		}
+		return err
+	}
+	if p.primary != nil {
+		var out store.Outcome
+		var upstreamErr error
+		switch {
+		case p.mock && !free && scenario == "primary_429":
+			upstreamErr = upstream.StatusError(429)
+		case p.mock && !free && scenario == "primary_503":
+			upstreamErr = upstream.StatusError(503)
+		default:
+			out, upstreamErr = p.primary(r.Context(), d, emit)
+		}
+		if upstream.Retryable(upstreamErr) && !streamed && !free && key.MaxAttempts >= 2 &&
+			p.fallback != nil && r.Context().Err() == nil {
+			quotaCtx, stop := context.WithTimeout(r.Context(), 5*time.Second)
+			reserved, err := p.reserveFallback(quotaCtx, key, row.ID)
+			stop()
+			if err != nil {
+				return finish(unavailableResult())
+			}
+			if !reserved {
+				out := failed(429, "rate_limited")
+				out.reason = "daily_quota"
+				return finish(out)
+			}
+			h.Set("X-Gateway-Attempts", "2")
+			h.Set("X-Gateway-Upstream", "fallback")
+			if p.mock {
+				h.Set("X-Gateway-Upstream", "mock-fallback")
+			}
+			out, upstreamErr = p.fallback(r.Context(), d, emit)
+		}
+		ans := result{Outcome: out}
+		switch {
+		case disconnected || r.Context().Err() != nil:
+			ans = failed(499, "cancelled")
+		case upstreamErr != nil:
+			ans = failed(502, "upstream_error")
+		}
+		ans = finish(ans)
+		ans.streamed = streamed
+		return ans
+	}
+	out := p.send(r.Context(), d)
+	if r.Context().Err() != nil {
+		return finish(failed(499, "cancelled"))
+	}
+	if out.Status != 200 || !json.Valid(out.Body) || (out.Usage != nil && (out.Usage.Prompt < 0 || out.Usage.Completion < 0)) {
+		return finish(failed(502, "upstream_error"))
+	}
+	return finish(result{Outcome: out})
+}
+
+// Use a new quota reservation for the second attempt, without consuming a
+// second RPM slot or opening a new credit hold.
+func (p *pipeline) reserveFallback(ctx context.Context, key store.Key, id string) (bool, error) {
+	ticket, err := p.guard.Reserve(ctx, key, id, 2, p.mock, time.Now())
+	if err != nil {
+		return false, err
+	}
+	if ticket.DayFull {
+		return false, nil
+	}
+	now := time.Now()
+	err = ticket.Confirm(ctx, now)
+	if err == nil {
+		err = p.store.MarkDispatch(ctx, key.ID, id, 2, now, p.mock, false)
+	}
+	if err != nil {
+		clean, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		if e := ticket.Release(clean); e != nil {
+			slog.Warn("quota_release_failed", "request_id", id)
+		}
+		if errors.Is(err, store.ErrDispatchDenied) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func writeEvent(w http.ResponseWriter, data []byte) error {
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	defer controller.SetWriteDeadline(time.Time{})
+	if _, err := w.Write(append(append([]byte("data: "), data...), '\n', '\n')); err != nil {
+		return err
+	}
+	return controller.Flush()
+}

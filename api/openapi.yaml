@@ -1,0 +1,585 @@
+openapi: 3.0.3
+info:
+  title: tiny-llm-gateway
+  version: 0.1.0
+  description: |
+    第一期接口契约。x-slice 是计划提供该接口的阶段，阶段 0 只提供 GET /healthz。
+    所有 /v1 请求使用网关虚拟密钥，客户端不得携带上游密钥。
+    预扣 5 分。输入输出词元合计每 1000 个计 1 分，向上取整，补扣不透支。
+    最终失败、取消或未报告用量时全额退款一次，已发出的真实调用仍占日额度。
+servers:
+  - url: http://127.0.0.1:18080
+    description: 本地默认端口，可通过 PORT 覆盖
+security:
+  - virtualKey: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      summary: 进程存活检查，不访问数据库、Redis 或模型
+      x-slice: 0
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Healthy' }
+  /readyz:
+    get:
+      operationId: ready
+      summary: 检查 PostgreSQL 和 Redis 是否可用
+      x-slice: 1
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Healthy' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/demo/session:
+    post:
+      operationId: createDemoSession
+      x-slice: 4
+      summary: 获得独立的临时模拟凭证
+      description: 只在内置模拟模式提供；凭证有效期 30 分钟，正文不缓存。
+      security: []
+      parameters:
+        - in: header
+          name: X-Demo-Session
+          required: true
+          schema: { type: string, enum: ['1'] }
+        - in: query
+          name: scenario
+          schema: { type: string, enum: [quota] }
+          description: 可选；创建独立的零日额度会话以演示免费降级。
+      responses:
+        '201':
+          description: 模拟凭证，仅返回一次。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expires_at]
+                properties:
+                  token: { type: string }
+                  expires_at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/BadChat' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/chat/completions:
+    post:
+      operationId: createChatCompletion
+      summary: 普通或流式对话
+      x-slice: 3
+      description: |
+        流式响应只有在终态成功写库后才发出 [DONE]；中途失败时关闭响应，不向流内追加 JSON 错误。
+        请求体最多 1 MiB。扫描 messages 中的文本，命中关键词直接拦截。
+        非流式请求支持同密钥幂等重放。只在指定幂等键时保存成功 JSON，最长 24 小时、最多 1 MiB。
+        仅对新请求执行日额度判定，已完成结果在分钟限额内仍可取回；重放的尝试数为 0。
+        日额度按 UTC 自然日的转发尝试计数。拦截、余额不足、重放均不产生新扣分或真实调用。
+        JobLens 单次授权禁止切换；只有明确允许两次尝试的密钥才支持主备切换。
+        仅在尚未向客户端提交响应时，主模型的 429、5xx 或首包超时允许切换一次。
+        切换须再次检查真实日额度，不再次预扣。额度用尽时真实请求返回 429。
+        公网仅使用模拟上游；演示降级不扣积分。客户端断开后取消上游并记录 499，
+        不尝试再发 HTTP 状态码。已输出的流不重试。
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - in: header
+          name: Idempotency-Key
+          description: 仅用于非流式请求，按虚拟密钥隔离。请求体、模式和模拟场景都参与内容核对。
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[!-~]+$' }
+        - in: header
+          name: X-Mock-Scenario
+          description: 仅对模拟模式的本次请求有效。
+          schema: { type: string, enum: [primary_429, primary_503, slow_stream] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatRequest' }
+            example:
+              model: mock-primary
+              messages:
+                - role: user
+                  content: 请提取示例岗位的技能要求
+              stream: false
+      responses:
+        '200':
+          description: 对话成功，含模拟降级及已完成的非流式重放。
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+            X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+            X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+            X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+            X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+            X-Idempotency-Replayed: { $ref: '#/components/headers/X-Idempotency-Replayed' }
+            Cache-Control: { description: 流式响应禁止缓存, schema: { type: string, example: no-cache } }
+            X-Accel-Buffering: { description: 流式响应关闭缓冲, schema: { type: string, example: 'no' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatResponse' }
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                data: {"choices":[{"index":0,"delta":{"content":"你好"}}]}
+
+                data: [DONE]
+
+        '400': { $ref: '#/components/responses/BadChat' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/InsufficientCredits' }
+        '409': { $ref: '#/components/responses/InProgress' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+  /v1/requests:
+    get:
+      operationId: listRequests
+      summary: 查询请求明细
+      description: 仅列当前密钥已结束的请求，按 (created_at, id) 倒序翻页，不含原始消息、密钥或重放正文。
+      x-slice: 1
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 最后一页的 next_cursor 为 null。
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/RequestLog' }
+                  next_cursor: { type: string, nullable: true }
+        '400': { $ref: '#/components/responses/BadQuery' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/credits/ledger:
+    get:
+      operationId: listCreditLedger
+      summary: 查询积分流水
+      description: 仅限当前密钥，按 (created_at, id) 倒序翻页，不包含原始消息、密钥或缓存的响应正文。
+      x-slice: 1
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 最后一页的 next_cursor 为 null。
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/LedgerEntry' }
+                  next_cursor: { type: string, nullable: true }
+        '400': { $ref: '#/components/responses/BadQuery' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/usage/summary:
+    get:
+      operationId: getUsageSummary
+      summary: 按当前虚拟密钥汇总用量和余额
+      description: |
+        仅统计已结束的请求。按请求创建时间过滤，起点包含、终点不含。余额始终取当前值。
+        请求数、转发次数、延迟和切换次数包括模拟请求。尝试两次计为一次切换。
+        错误为 4xx/5xx（包括拦截，不含单列的 499）。词元总量只统计用量已知的真实调用。
+        未知用量只统计已转发且未获得用量的请求。没有记录时平均延迟和 P95 均为 null。
+      x-slice: 1
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - in: query
+          name: from
+          schema: { type: string, format: date-time }
+        - in: query
+          name: to
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: 当前密钥的汇总
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UsageSummary' }
+        '400': { $ref: '#/components/responses/BadQuery' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+components:
+  securitySchemes:
+    virtualKey:
+      type: http
+      scheme: bearer
+      description: 网关签发的虚拟密钥，仅允许读取自身记录。
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      description: 可选的调用方追踪标识，不作为扣款或重放依据。缺失或不符合格式时由网关生成。
+      schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      description: 原样传回上一页的 next_cursor。首次查询不传。
+      schema: { type: string, minLength: 1 }
+  headers:
+    X-Request-Id:
+      description: 请求追踪编号
+      schema: { type: string }
+    X-Gateway-Upstream:
+      description: 最终使用的上游，未转发时为 none。
+      schema: { type: string, enum: [primary, fallback, mock-primary, mock-fallback, mock-degraded, none] }
+    X-Gateway-Attempts:
+      description: 本次实际转发次数，未转发为 0。
+      schema: { type: integer, minimum: 0, maximum: 2 }
+    X-Gateway-Mode:
+      description: 网关执行模式
+      schema: { type: string, enum: [real, mock, quota_fallback_mock] }
+    X-Gateway-Degraded:
+      description: 仅模拟配额降级时返回。
+      schema: { type: string, enum: [quota_fallback_mock] }
+    X-Credits-Remaining:
+      description: 仅限已鉴权且可取得余额时。流式输出为预扣后快照，最终值查流水或汇总。
+      schema: { type: integer, format: int64, minimum: 0 }
+    X-Idempotency-Replayed:
+      description: 仅重放已完成的非流式响应时为 true。
+      schema: { type: boolean }
+    Retry-After:
+      description: 超过每分钟上限后应等待的秒数。
+      schema: { type: integer, minimum: 1 }
+    X-RateLimit-Limit:
+      schema: { type: integer, minimum: 0 }
+    X-RateLimit-Remaining:
+      schema: { type: integer, minimum: 0 }
+    X-RateLimit-Reset:
+      description: 当前窗口结束时间，Unix 秒。
+      schema: { type: integer, format: int64 }
+  responses:
+    Healthy:
+      description: 检查通过
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: { type: string, enum: [ok] }
+          example: { status: ok }
+    BadQuery:
+      description: 查询参数或游标无效。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: invalid_request
+              message: 查询参数或游标无效。
+              request_id: req_001
+              details: {}
+    BadChat:
+      description: 内容命中拦截规则。参数错误或流式请求传入幂等键时使用 invalid_request。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: content_blocked
+              message: 内容命中拦截规则。参数错误或流式请求传入幂等键时使用 invalid_request。
+              request_id: req_001
+              details: {}
+    Unauthorized:
+      description: 虚拟密钥无效或已到期。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: unauthorized
+              message: 虚拟密钥无效或已到期。
+              request_id: req_001
+              details: {}
+    InsufficientCredits:
+      description: 可用积分不足 5 分。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: insufficient_credits
+              message: 可用积分不足 5 分。
+              request_id: req_001
+              details: {}
+    InProgress:
+      description: |
+        idempotency_in_progress 表示执行中，idempotency_conflict 表示同键不同内容，
+        idempotency_unavailable 表示原请求失败、状态不明、过期或无可重放正文。均不重新转发。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: idempotency_in_progress
+              message: 相同幂等键的请求尚未完成。
+              request_id: req_001
+              details: {}
+    TooLarge:
+      description: 请求体超过 1 MiB。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: request_too_large
+              message: 请求体超过 1 MiB。
+              request_id: req_001
+              details: {}
+    RateLimited:
+      description: 超过分钟或日额度，details.reason 区分 rpm 和 daily_quota。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+        Retry-After: { $ref: '#/components/headers/Retry-After' }
+        X-RateLimit-Limit: { $ref: '#/components/headers/X-RateLimit-Limit' }
+        X-RateLimit-Remaining: { $ref: '#/components/headers/X-RateLimit-Remaining' }
+        X-RateLimit-Reset: { $ref: '#/components/headers/X-RateLimit-Reset' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: rate_limited
+              message: 超过分钟或日额度，details.reason 区分 rpm 和 daily_quota。
+              request_id: req_001
+              details: {}
+    UpstreamError:
+      description: 上游服务未能完成请求。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: upstream_error
+              message: 上游服务未能完成请求。
+              request_id: req_001
+              details: {}
+    Unavailable:
+      description: 依赖服务不可用，拒绝转发。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: service_unavailable
+              message: 依赖服务不可用，拒绝转发。
+              request_id: req_001
+              details: {}
+    UpstreamTimeout:
+      description: 等待上游响应超时。
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
+        X-Gateway-Attempts: { $ref: '#/components/headers/X-Gateway-Attempts' }
+        X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
+        X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
+        X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: upstream_timeout
+              message: 等待上游响应超时。
+              request_id: req_001
+              details: {}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id, details]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details: { type: object, additionalProperties: true }
+    ChatRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model: { type: string, minLength: 1 }
+        stream: { type: boolean, default: false }
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role: { type: string, minLength: 1 }
+              content:
+                oneOf:
+                  - type: string
+                  - type: array
+                    minItems: 1
+                    items:
+                      type: object
+                      required: [type, text]
+                      properties:
+                        type: { type: string, enum: [text] }
+                        text: { type: string }
+        response_format:
+          type: object
+          description: 原样传递结构化输出约束，如 JobLens 的 json_schema。
+          additionalProperties: true
+      additionalProperties: true
+    ChatResponse:
+      type: object
+      required: [choices]
+      properties:
+        id: { type: string }
+        model: { type: string }
+        choices:
+          type: array
+          items:
+            type: object
+            required: [message]
+            properties:
+              index: { type: integer }
+              message:
+                type: object
+                properties:
+                  role: { type: string }
+                  content: { type: string, nullable: true }
+              finish_reason: { type: string, nullable: true }
+        usage:
+          type: object
+          nullable: true
+          properties:
+            prompt_tokens: { type: integer, minimum: 0 }
+            completion_tokens: { type: integer, minimum: 0 }
+            total_tokens: { type: integer, minimum: 0 }
+    RequestLog:
+      type: object
+      required: [request_id, state, model, upstream_used, attempts, stream, status_code,
+        usage_status, prompt_tokens, completion_tokens, latency_ms, error_code, created_at]
+      properties:
+        request_id: { type: string }
+        state: { type: string, enum: [succeeded, failed, cancelled] }
+        model: { type: string }
+        upstream_used: { type: string }
+        attempts: { type: integer, minimum: 0, maximum: 2 }
+        stream: { type: boolean }
+        status_code:
+          type: integer
+          description: 499 表示客户端取消，仅用于记录。
+        usage_status: { type: string, enum: [known, unknown] }
+        prompt_tokens: { type: integer, minimum: 0, nullable: true, description: 用量未知时必须为 null。 }
+        completion_tokens: { type: integer, minimum: 0, nullable: true, description: 用量未知时必须为 null。 }
+        latency_ms: { type: integer, format: int64, minimum: 0 }
+        error_code: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+    LedgerEntry:
+      type: object
+      description: 每笔预扣最多对应一笔结算或退款。正数归还，负数扣减。
+      required: [request_id, entry_type, delta, balance_after, uncollected, status, created_at]
+      properties:
+        request_id: { type: string }
+        entry_type: { type: string, enum: [hold, settle, refund] }
+        delta: { type: integer, format: int64 }
+        balance_after: { type: integer, format: int64, minimum: 0 }
+        uncollected: { type: integer, format: int64, minimum: 0, description: 结算时因余额不足未能收取的积分。 }
+        status: { type: string, enum: [held, settled, refunded] }
+        created_at: { type: string, format: date-time }
+    UsageSummary:
+      type: object
+      required: [key_name, total_requests, upstream_attempts, success_count, error_count,
+        cancelled_count, blocked_count, failover_count, degraded_mock_count,
+        known_prompt_tokens, known_completion_tokens, unknown_usage_count,
+        avg_latency_ms, p95_latency_ms, credit_balance]
+      properties:
+        key_name: { type: string }
+        total_requests: { $ref: '#/components/schemas/Count' }
+        upstream_attempts: { $ref: '#/components/schemas/Count' }
+        success_count: { $ref: '#/components/schemas/Count' }
+        error_count: { $ref: '#/components/schemas/Count' }
+        cancelled_count: { $ref: '#/components/schemas/Count' }
+        blocked_count: { $ref: '#/components/schemas/Count' }
+        failover_count: { $ref: '#/components/schemas/Count' }
+        degraded_mock_count: { $ref: '#/components/schemas/Count' }
+        known_prompt_tokens: { $ref: '#/components/schemas/Count' }
+        known_completion_tokens: { $ref: '#/components/schemas/Count' }
+        unknown_usage_count: { $ref: '#/components/schemas/Count' }
+        avg_latency_ms: { type: number, minimum: 0, nullable: true }
+        p95_latency_ms: { type: number, minimum: 0, nullable: true }
+        credit_balance: { type: integer, format: int64, minimum: 0 }
+    Count:
+      type: integer
+      format: int64
+      minimum: 0
