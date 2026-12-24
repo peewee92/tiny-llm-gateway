@@ -24,3 +24,10 @@
 参考：[Render Blueprint 规范](https://render.com/docs/blueprint-spec)、[持久磁盘与部署切换](https://render.com/docs/disks)。
 
 免费实例限制见 [Render 免费部署说明](https://render.com/docs/free)。
+
+## 首次云端验收
+
+- Render 免费实例，Oregon；使用独立的 Neon PostgreSQL 直连和 Upstash Redis TCP/TLS，两者均不复用 JobLens 资源。
+- 已部署提交 [4778a6e](https://github.com/peewee92/tiny-llm-gateway/commit/4778a6e874094dd2ef5c87978e9020907fd44bcc) 的 [GitHub CI](https://github.com/peewee92/tiny-llm-gateway/actions/runs/51402452586) 全绿。Render 蓝图自动同步和服务自动部署均关闭。
+- 健康与就绪检查均返回 200。公网 Chromium 测试覆盖桌面和窄屏、访客隔离、内容拦截、主备切换、限流、日额度降级、分页及取消退款。
+- 手动停止再恢复后，新进程通过就绪检查，同一会话仍有 99 分，流水仍为预扣 5 分和结算返还 4 分，请求记录仍为一条。恢复后重复通过公网浏览器测试。所有请求使用模拟上游。

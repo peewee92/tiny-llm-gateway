@@ -20,7 +20,7 @@ docker compose up --build -d --wait
 curl -fsS http://127.0.0.1:18080/readyz
 ```
 
-本地调试台：[127.0.0.1:18080](http://127.0.0.1:18080/)。公网演示尚未发布，见[部署与验收](docs/deploy.md)。
+本地调试台：[127.0.0.1:18080](http://127.0.0.1:18080/)。[公网模拟演示](https://tiny-llm-gateway.onrender.com/) 已通过验收。免费实例空闲后会休眠，首次打开可能需要等待；见[部署与验收](docs/deploy.md)。
 
 | 接口 | 用途 |
 | --- | --- |
