@@ -32,9 +32,19 @@ func New(s *store.Store, cache *redis.Client) http.Handler {
 
 // NewChat wires an operator-configured upstream. Mock and real accounting
 // remain disjoint, and secrets are owned by the upstream clients.
-func NewChat(s *store.Store, cache *redis.Client, mock bool, primary, fallback *upstream.Client) http.Handler {
+func NewChat(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client) http.Handler {
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: "tiny:quota:v1"},
 		filter: moderation.FromEnv(), mock: mock, primary: remoteAttempt(primary), fallback: remoteAttempt(fallback)}
+	if mock && localConsole {
+		send := p.primary
+		p.primary = func(ctx context.Context, d dispatch, emit func([]byte) error) (store.Outcome, error) {
+			if d.Degraded {
+				return demoAttempt(ctx, d, emit)
+			}
+			return send(ctx, d, emit)
+		}
+		return newHandler(s, cache, p.serve, p.demoRoutes)
+	}
 	return newHandler(s, cache, p.serve)
 }
 

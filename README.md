@@ -33,7 +33,7 @@ curl -fsS http://127.0.0.1:18080/readyz
 
 ## 操作演示
 
-**[观看 1 分钟实操录屏（MP4）](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v1/tiny-llm-gateway-walkthrough.mp4)**：从克隆仓库和启动网关开始，在调试台发送请求，再通过 JobLens 本地后端解析一条脱敏岗位要求。最后逐字核对原文证据和积分流水。全程只用模拟模型，没有展示密钥。[按步骤复现](docs/joblens-integration.md)。
+**[观看完整网页实操（MP4）](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v2/tiny-llm-gateway-browser-walkthrough.mp4)**：克隆并启动网关 → 在调试台发送请求 → 在 JobLens 网页导入脱敏岗位并授权解析一次 → 对照岗位原文与返回证据 → 返回同一网关会话核对积分。全程只用本机模拟模型，不展示密钥。[按步骤复现](docs/joblens-integration.md)。
 
 | 操作 | 看哪里 |
 | --- | --- |
@@ -104,6 +104,7 @@ flowchart LR
 | `SEED_DEMO_KEY`、`SEED_EVAL_V1_KEY`、`SEED_EVAL_V2_KEY` | 初始化虚拟密钥，数据库只保存摘要 |
 | `UPSTREAM_MODE` | `mock`（默认）或私有 `real` |
 | `MOCK_UPSTREAM_BASE_URL`、`MOCK_FALLBACK_BASE_URL` | 宿主机联调用的回环 HTTP 地址；留空用内置模拟 |
+| `MOCK_LOCAL_CONSOLE` | 设为 `1`，为使用独立回环模拟上游的本地网关开启调试台和临时会话；真实模式不启用 |
 | `REAL_UPSTREAM_BASE_URL`、`REAL_UPSTREAM_API_KEY`、`REAL_FALLBACK_BASE_URL`、`REAL_FALLBACK_API_KEY` | 私有模式才使用；不配置到公开演示 |
 | `BLOCKED_KEYWORDS` | 逗号分隔的测试词，不区分大小写 |
 

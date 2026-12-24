@@ -35,7 +35,7 @@ paths:
       operationId: createDemoSession
       x-slice: 4
       summary: 获得独立的临时模拟凭证
-      description: 只在内置模拟模式提供；凭证有效期 30 分钟，正文不缓存。
+      description: 内置模拟模式提供；使用独立回环模拟上游时，可显式启用本地调试台。真实模式不提供。凭证有效期 30 分钟，正文不缓存。
       security: []
       parameters:
         - in: header

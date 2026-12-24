@@ -6,12 +6,75 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"tiny-llm-gateway/internal/config"
 	"tiny-llm-gateway/internal/store"
+	"tiny-llm-gateway/internal/upstream"
 )
+
+func TestLoopbackMockConsole(t *testing.T) {
+	ctx := testContext(t)
+	s, cache := dependencies(t, ctx)
+	must(t, s.Init(ctx, testSeeds(t)))
+	var calls atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "" {
+			t.Error("unexpected mock request path or leaked credential")
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"mock"}}],"usage":{"prompt_tokens":900,"completion_tokens":101}}`))
+	}))
+	defer receiver.Close()
+	client, err := upstream.NewLocal(receiver.URL+"/v1", time.Second)
+	must(t, err)
+	request := func(h http.Handler, method, path, token string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(sample)).WithContext(ctx)
+		r.Header.Set("X-Demo-Session", "1")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d (%s)", method, path, w.Code, want, w.Body)
+		}
+		return w
+	}
+	for _, h := range []http.Handler{NewChat(s, cache, true, false, client, nil), NewChat(s, cache, false, true, client, nil)} {
+		request(h, "GET", "/", "", 404)
+		request(h, "POST", "/v1/demo/session", "", 404)
+	}
+	h := NewChat(s, cache, true, true, client, nil)
+	request(h, "GET", "/", "", 200)
+	session := func(query string) string {
+		w := request(h, "POST", "/v1/demo/session"+query, "", 201)
+		var reply struct{ Token string }
+		must(t, json.Unmarshal(w.Body.Bytes(), &reply))
+		if len(reply.Token) != 64 {
+			t.Fatal("invalid temporary credential")
+		}
+		t.Cleanup(func() { cache.Del(context.Background(), authPrefix+config.KeyHash(reply.Token)) })
+		return reply.Token
+	}
+	token := session("")
+	w := request(h, "POST", "/v1/chat/completions", token, 200)
+	if w.Header().Get("X-Gateway-Upstream") != "mock-primary" || w.Header().Get("X-Credits-Remaining") != "98" {
+		t.Fatal("the local mock call must settle at 98")
+	}
+	ledger := request(h, "GET", "/v1/credits/ledger", token, 200).Body.String()
+	if !strings.Contains(ledger, `"delta":-5`) || !strings.Contains(ledger, `"delta":3`) {
+		t.Fatal("missing hold or settlement", ledger)
+	}
+	w = request(h, "POST", "/v1/chat/completions", session("?scenario=quota"), 200)
+	if w.Header().Get("X-Gateway-Degraded") != "quota_fallback_mock" || calls.Load() != 1 {
+		t.Fatal("quota fallback must not call the configured mock")
+	}
+}
 
 func TestDemoSessions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

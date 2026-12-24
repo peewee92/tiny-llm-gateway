@@ -105,7 +105,8 @@ func run(ctx context.Context, port string) error {
 	defer stop()
 	go purgeReplays(maintenance, s)
 	if remote != nil {
-		return serve(ctx, ln, httpapi.NewChat(s, cache, mock, remote, fallback))
+		localConsole := bind == "127.0.0.1" && os.Getenv("MOCK_LOCAL_CONSOLE") == "1"
+		return serve(ctx, ln, httpapi.NewChat(s, cache, mock, localConsole, remote, fallback))
 	}
 	return serve(ctx, ln, httpapi.NewDemo(s, cache))
 }

@@ -31,6 +31,7 @@ export JOBLENS="$(cd ../JobLens-Agent && pwd)"
   trap 'docker compose exec -T postgres dropdb -U gateway "$db"; rm -rf "$scratch"' EXIT
 
   export ACCEPT_DATABASE_URL="host=127.0.0.1 port=${PG_HOST_PORT:-15432} user=gateway dbname=$db sslmode=disable"
+  export PGPASSWORD="$(docker compose exec -T postgres printenv POSTGRES_PASSWORD)"
   export ACCEPT_REDIS_URL="redis://127.0.0.1:${REDIS_HOST_PORT:-16379}/14"
   go build -o "$scratch/gateway" ./cmd/server
 
@@ -43,7 +44,7 @@ export JOBLENS="$(cd ../JobLens-Agent && pwd)"
 
 ### 使用自己的脱敏样本（可选）
 
-默认使用合成岗位。若想按[实操录屏](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v1/tiny-llm-gateway-walkthrough.mp4)替换证据，把**人工脱敏后的一条岗位要求**保存成 UTF-8 单行文本，在上述 Python 命令末尾加 `--evidence-file /path/to/redacted-requirement.txt`。只保留通用技能要求，不要提交完整岗位、公司名、地址或联系方式。
+默认使用合成岗位。若要复现[网页录屏](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v2/tiny-llm-gateway-browser-walkthrough.mp4)中的证据核对，把**人工脱敏后的一条岗位要求**保存成 UTF-8 单行文本，在上述 Python 命令末尾加 `--evidence-file /path/to/redacted-requirement.txt`。这条命令验收的是后端流程，不会启动网页。只保留通用技能要求，不要提交完整岗位、公司名、地址或联系方式。
 
 默认不打印岗位证据；加 `--show-evidence` 才会打印输入片段、JobLens 返回的证据与网关流水。无论环境变量怎样配置，该脚本都会强制使用本机模拟上游。模拟响应固定回传原文，用来验证证据链和记账，不衡量模型实际的解析准确率。
 
@@ -66,6 +67,16 @@ PASS evidence=exact joblens_transport=loopback_http joblens_attempts=1 upstream_
 
 这个验收脚本配置的是 **JobLens 本地后端**，不是公开网页里的模型连接表单。首次接入需要 `REQUIREMENT_EXTRACTOR_PROVIDER=openai`、`REQUIREMENT_EXTRACTOR_API_STYLE=chat_completions`、一个支持岗位 JSON Schema 输出的模型，以及把网关虚拟密钥配置为 `OPENAI_API_KEY`；这些就绪后，只需将 `OPENAI_BASE_URL` 切到网关的 `http://127.0.0.1:18080/v1`（以实际端口为准）。若客户端跑在容器里，地址要换成该容器能访问的网关地址。
 
+要在 **JobLens 本地网页**操作，用独立的模拟服务提供岗位 JSON Schema 响应，让网关指向它。把上面的模型配置放进仅自己可读的文件（`REQUIREMENT_EXTRACTOR_MODEL` 与模拟服务一致），再在 JobLens 根目录运行：
+
+```sh
+python3 scripts/local.py --directory /path/to/fresh-demo-data \
+  --model-config /path/to/local-mock.env --local-requirement-gateway
+```
+
+网页只通过这个显式选项接受服务端预设的 `http://127.0.0.1:<端口>/v1`，并且只用于提取岗位要求，不改变公网模型设置。从「添加岗位 → 逐条填写」保存脱敏岗位，在详情页点「AI 分析岗位 → 提取要求」，核对并授权一次，再展开「对照原文核对岗位要求」。
+
 - 内置调试台和公网演示仅返回固定模拟文本，适合验证网关，不满足 JobLens 的结构化岗位解析。请使用上述本机联调流程复现，不要把私有岗位数据发给公网演示。
 - 对本地 Go 服务指定 `MOCK_UPSTREAM_BASE_URL` 可使用独立回环模拟服务，只在回环监听，不跟随重定向，不传下游凭证。可加 `MOCK_FALLBACK_BASE_URL` 验证首段前切换；两个评测密钥默认仅允许一次尝试。
+- 在独立回环模拟模式下，可以加 `MOCK_LOCAL_CONSOLE=1` 打开调试台。录屏把调试台生成的临时凭证仅在本机配置给 JobLens 后端，两边因此能核对同一笔积分。点击「积分流水」会同时刷新余额。临时会话只适合本地演示，不要把该网关代理到公网。
 - `python3 scripts/local.py` 会清理继承的模型环境变量；不要在命令前加一行环境变量就假设工作台已接通。`eval_real_jds.py` 另有上游地址校验，也不用于本流程。

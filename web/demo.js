@@ -107,7 +107,7 @@ on('limit', async () => { for (let i = 0; i < 7; i++) if (await chat({quiet: tru
 on('quota', async () => { await session(true); await chat(); });
 on('reset', async () => { await session(); status('已新建独立会话。'); }, false);
 on('requests', () => page('/v1/requests'), false);
-on('ledger', () => page('/v1/credits/ledger'), false);
+on('ledger', () => page('/v1/credits/ledger'));
 on('next', () => page(list, cursor), false);
 on('summary', () => refresh(true), false);
 on('copy', async () => {

@@ -23,12 +23,14 @@ func NewDemo(s *store.Store, cache *redis.Client) http.Handler {
 func newDemo(s *store.Store, cache *redis.Client, prefix string) http.Handler {
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
 		filter: moderation.FromEnv(), mock: true, primary: demoAttempt, fallback: demoAttempt}
-	return newHandler(s, cache, p.serve, func(mux *http.ServeMux) {
-		mux.HandleFunc("POST /v1/demo/session", p.createDemo)
-		mux.HandleFunc("GET /{$}", asset("text/html; charset=utf-8", web.Index))
-		mux.HandleFunc("GET /demo.js", asset("text/javascript; charset=utf-8", web.Script))
-		mux.HandleFunc("GET /demo.css", asset("text/css; charset=utf-8", web.CSS))
-	})
+	return newHandler(s, cache, p.serve, p.demoRoutes)
+}
+
+func (p *pipeline) demoRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/demo/session", p.createDemo)
+	mux.HandleFunc("GET /{$}", asset("text/html; charset=utf-8", web.Index))
+	mux.HandleFunc("GET /demo.js", asset("text/javascript; charset=utf-8", web.Script))
+	mux.HandleFunc("GET /demo.css", asset("text/css; charset=utf-8", web.CSS))
 }
 
 func asset(media string, body []byte) http.HandlerFunc {
