@@ -16,17 +16,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
-SOURCE = "必须熟悉 Python，并能独立编写自动化测试。"
-DESCRIPTION = (
-    "我们正在招聘后端软件工程师，负责维护内部服务和提升研发效率。\n"
-    "岗位要求：\n" + SOURCE +
-    "\n岗位职责：与团队共同维护服务质量并持续改进交付流程。"
-)
+DEFAULT_EVIDENCE = "必须熟悉 Python，并能独立编写自动化测试。"
 MODEL = "joblens-local-mock"
+
+
+def job_description(evidence):
+    return (
+        "我们正在招聘后端软件工程师，负责维护内部服务和提升研发效率。\n"
+        "岗位要求：\n" + evidence +
+        "\n岗位职责：与团队共同维护服务质量并持续改进交付流程。"
+    )
+
+
+def load_evidence(path):
+    line = path.read_text(encoding="utf-8").strip()
+    if not 8 <= len(line) <= 80 or re.search(
+            r"[\r\n@<>]|https?://|[0-9]{7,}|地址|微信|电话|联系人", line, re.I):
+        raise ValueError("provide one short, manually de-identified job requirement")
+    return line
 
 
 class Fixture(BaseHTTPRequestHandler):
     calls = 0
+    evidence = DEFAULT_EVIDENCE
+    capability = "Python 自动化测试"
 
     def log_message(self, *_):
         pass
@@ -44,11 +57,11 @@ class Fixture(BaseHTTPRequestHandler):
             assert "requirements" in schema["json_schema"]["schema"]["properties"]
             assert payload["max_completion_tokens"] > 0
             message = next(m["content"] for m in payload["messages"] if m["role"] == "user")
-            source = re.search(r"^\[(S\d{4})\] " + re.escape(SOURCE) + "$", message, re.M)
+            source = re.search(r"^\[(S\d{4})\] " + re.escape(self.evidence) + "$", message, re.M)
             assert source
             content = {"requirements": [{
-                "type": "skill", "sourceCandidateId": source[1], "originalText": SOURCE,
-                "normalizedCapability": "Python 自动化测试", "importance": "must_have", "confidence": 1,
+                "type": "skill", "sourceCandidateId": source[1], "originalText": self.evidence,
+                "normalizedCapability": self.capability, "importance": "must_have", "confidence": 1,
             }]}
             out = {"id": "chatcmpl-fixture", "object": "chat.completion", "model": MODEL,
                    "choices": [{"index": 0, "finish_reason": "stop",
@@ -102,7 +115,7 @@ def joblens_http(application):
                 raise RuntimeError("JobLens HTTP server did not stop")
 
 
-def verify_joblens(backend, directory, url, token):
+def verify_joblens(backend, directory, url, token, evidence, report):
     env_prefixes = ("OPENAI_", "REQUIREMENT_", "PROFILE_", "SEMANTIC_", "BYOK_", "CAREER_", "JOBLENS_")
     for key in tuple(os.environ):
         if key.startswith(env_prefixes) or key.upper().endswith("_PROXY"):
@@ -130,10 +143,12 @@ def verify_joblens(backend, directory, url, token):
                 raise AssertionError(f"{method} {path}: {resp.status_code} {resp.json().get('error', {}).get('code')}")
             return resp.json()
         job = api("POST", "/job-imports/manual",
-                  json={"title": "后端软件工程师", "company": "模拟公司", "description": DESCRIPTION})
+                  json={"title": "后端软件工程师", "company": "已脱敏", "description": job_description(evidence)})
+        report("JobLens HTTP：岗位导入成功（公司已脱敏）")
         path = "/jobs/" + job["jobId"]
         plan = api("GET", path + "/requirement-call-plan")
         assert plan["available"], plan["blockerCode"]
+        report("JobLens HTTP：按授权计划提交解析，最多 1 次模型调用")
         receipt = api("POST", path + "/requirement-calls", json={
             "actionId": "gateway-local-mock", "planDigest": plan["planDigest"],
             "confirmed": True, "maxProviderCalls": 1,
@@ -141,8 +156,11 @@ def verify_joblens(backend, directory, url, token):
         assert receipt["status"] == "completed", receipt["errorCode"]
         assert (receipt["attempts"], receipt["inputTokens"], receipt["outputTokens"]) == (1, 900, 101)
         result = api("GET", path + "/requirements")
-        assert any(r["originalText"] == SOURCE and r["evidenceSpan"] == SOURCE
-                   for r in result["requirements"])
+        requirement = next((r for r in result["requirements"]
+                            if r["originalText"] == evidence and r["evidenceSpan"] == evidence), None)
+        assert requirement is not None, "returned evidence differs from the submitted source"
+        report(f"岗位原文：{evidence}")
+        report(f"返回证据：{requirement['evidenceSpan']}")
         assert result["extractionId"] == receipt["extractionId"]
 
 
@@ -152,7 +170,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--joblens", type=Path, required=True)
     parser.add_argument("--gateway", type=Path, required=True)
+    parser.add_argument("--evidence-file", type=Path, help="one manually de-identified UTF-8 requirement")
+    parser.add_argument("--show-evidence", action="store_true", help="show the submitted excerpt and verified result")
     args = parser.parse_args()
+    evidence = load_evidence(args.evidence_file) if args.evidence_file else DEFAULT_EVIDENCE
+    Fixture.calls = 0
+    Fixture.evidence = evidence
+    Fixture.capability = evidence if args.evidence_file else "Python 自动化测试"
+
+    def report(text):
+        if args.show_evidence:
+            print(text, flush=True)
+
     backend = args.joblens.resolve() / "services/backend"
     gateway = args.gateway.resolve()
     database = os.environ["ACCEPT_DATABASE_URL"]
@@ -165,16 +194,18 @@ def main():
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-        env = {**os.environ, "DATABASE_URL": database, "REDIS_URL": redis, "PORT": str(port),
+        env = {k: v for k, v in os.environ.items() if not (
+            k.startswith(("REAL_UPSTREAM_", "REAL_FALLBACK_", "MOCK_")) or k.upper().endswith("_PROXY"))}
+        env.update({"DATABASE_URL": database, "REDIS_URL": redis, "PORT": str(port), "UPSTREAM_MODE": "mock",
                "SEED_DEMO_KEY": secrets.token_hex(32), "SEED_EVAL_V1_KEY": token,
                "SEED_EVAL_V2_KEY": secrets.token_hex(32),
-               "MOCK_UPSTREAM_BASE_URL": f"http://127.0.0.1:{fixture.server_port}/v1"}
+               "MOCK_UPSTREAM_BASE_URL": f"http://127.0.0.1:{fixture.server_port}/v1"})
         with subprocess.Popen([gateway], cwd=directory, env=env) as server:
             try:
                 with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False,
                                   headers={"Authorization": "Bearer " + token}) as client:
                     ready(client, server)
-                    verify_joblens(backend, directory, str(client.base_url).rstrip("/") + "/v1", token)
+                    verify_joblens(backend, directory, str(client.base_url).rstrip("/") + "/v1", token, evidence, report)
                     rows = client.get("/v1/requests").raise_for_status().json()["items"]
                     ledger = client.get("/v1/credits/ledger").raise_for_status().json()["items"]
                     summary = client.get("/v1/usage/summary").raise_for_status().json()
@@ -185,6 +216,8 @@ def main():
                     assert len(ledger) == 2 and all(x["request_id"] == row["request_id"] for x in ledger)
                     assert [(x["entry_type"], x["delta"]) for x in ledger] == [("settle", 3), ("hold", -5)]
                     assert summary["credit_balance"] == 9998 and summary["known_prompt_tokens"] == 0
+                    report(f"网关：{row['upstream_used']} · 上游调用 {Fixture.calls} 次")
+                    report(f"流水：预扣 {ledger[1]['delta']} 分，结算返还 +{ledger[0]['delta']} 分；余额 {summary['credit_balance']:,} 分")
                     print("PASS evidence=exact joblens_transport=loopback_http joblens_attempts=1 upstream_http_calls=1 hold=-5 settle=+3 balance=9998")
             finally:
                 server.terminate()

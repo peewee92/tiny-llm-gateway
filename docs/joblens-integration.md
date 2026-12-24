@@ -41,13 +41,19 @@ export JOBLENS="$(cd ../JobLens-Agent && pwd)"
 
 脚本会生成当次专用的虚拟密钥，启动网关和本机模拟模型，结束后关闭服务并清除临时 SQLite。上面的命令只清理此次新建的 PostgreSQL 库，不删现有账本。
 
+### 使用自己的脱敏样本（可选）
+
+默认使用合成岗位。若想按[实操录屏](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v1/tiny-llm-gateway-walkthrough.mp4)替换证据，把**人工脱敏后的一条岗位要求**保存成 UTF-8 单行文本，在上述 Python 命令末尾加 `--evidence-file /path/to/redacted-requirement.txt`。只保留通用技能要求，不要提交完整岗位、公司名、地址或联系方式。
+
+默认不打印岗位证据；加 `--show-evidence` 才会打印输入片段、JobLens 返回的证据与网关流水。无论环境变量怎样配置，该脚本都会强制使用本机模拟上游。模拟响应固定回传原文，用来验证证据链和记账，不衡量模型实际的解析准确率。
+
 ## 3. 看验收结果
 
 | 步骤 | 实际核对 |
 | --- | --- |
-| 导入和授权 | 导入合成岗位，读取授权计划，只同意 1 次模型调用。 |
+| 导入和授权 | 导入测试岗位，读取授权计划，只同意 1 次模型调用。 |
 | 网关转发 | 本机模拟服务恰好收到 1 次请求，验证 Chat Completions 请求中的 JSON Schema 和原文候选。 |
-| JobLens 取回结果 | 岗位原文及证据片段都与合成描述一致。 |
+| JobLens 取回结果 | 返回的岗位原文与证据片段都逐字匹配输入。 |
 | 网关查账 | 模拟用量 900 输入 + 101 输出词元；预扣 5 分，结算返还 3 分，余额从 10,000 变为 9,998。模拟词元不计入真实用量汇总。 |
 
 成功时最后一行：
@@ -60,6 +66,6 @@ PASS evidence=exact joblens_transport=loopback_http joblens_attempts=1 upstream_
 
 这个验收脚本配置的是 **JobLens 本地后端**，不是公开网页里的模型连接表单。首次接入需要 `REQUIREMENT_EXTRACTOR_PROVIDER=openai`、`REQUIREMENT_EXTRACTOR_API_STYLE=chat_completions`、一个支持岗位 JSON Schema 输出的模型，以及把网关虚拟密钥配置为 `OPENAI_API_KEY`；这些就绪后，只需将 `OPENAI_BASE_URL` 切到网关的 `http://127.0.0.1:18080/v1`（以实际端口为准）。若客户端跑在容器里，地址要换成该容器能访问的网关地址。
 
-- 内置调试台和公网演示仅返回固定模拟文本，适合验证网关，不满足 JobLens 的结构化岗位解析。请使用上述回环合成流程复现，不要把私有岗位数据发给公网演示。
+- 内置调试台和公网演示仅返回固定模拟文本，适合验证网关，不满足 JobLens 的结构化岗位解析。请使用上述本机联调流程复现，不要把私有岗位数据发给公网演示。
 - 对本地 Go 服务指定 `MOCK_UPSTREAM_BASE_URL` 可使用独立回环模拟服务，只在回环监听，不跟随重定向，不传下游凭证。可加 `MOCK_FALLBACK_BASE_URL` 验证首段前切换；两个评测密钥默认仅允许一次尝试。
 - `python3 scripts/local.py` 会清理继承的模型环境变量；不要在命令前加一行环境变量就假设工作台已接通。`eval_real_jds.py` 另有上游地址校验，也不用于本流程。

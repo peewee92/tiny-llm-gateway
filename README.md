@@ -33,6 +33,8 @@ curl -fsS http://127.0.0.1:18080/readyz
 
 ## 操作演示
 
+**[观看 1 分钟实操录屏（MP4）](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v1/tiny-llm-gateway-walkthrough.mp4)**：从克隆仓库和启动网关开始，在调试台发送请求，再通过 JobLens 本地后端解析一条脱敏岗位要求。最后逐字核对原文证据和积分流水。全程只用模拟模型，没有展示密钥。[按步骤复现](docs/joblens-integration.md)。
+
 | 操作 | 看哪里 |
 | --- | --- |
 | 点击「发送请求」 | 响应区返回模拟文本；新会话余额从 100 变为 99。「积分流水」可见预扣 5 分、结算返还 4 分。 |
