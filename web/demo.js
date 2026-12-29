@@ -1,6 +1,7 @@
 'use strict';
 const byId = id => document.getElementById(id);
 let token = '', abort = null, list = '', cursor = '';
+let currentPurpose = new URLSearchParams(location.search).get('purpose') === 'joblens' ? 'joblens' : 'demo';
 const command = 'curl /v1/chat/completions -H "Authorization: Bearer YOUR_VIRTUAL_KEY" -H "Content-Type: application/json" -d \'{"model":"mock-model","messages":[{"role":"user","content":"Hello"}]}\'';
 const status = message => { byId('status').textContent = message; };
 const render = (id, value) => { byId(id).textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
@@ -51,13 +52,26 @@ async function loadSummary() {
   render('records', data);
   status('已更新近 30 天用量汇总。');
 }
-async function session(quota = false) {
-  const info = await checked(await fetch('/v1/demo/session' + (quota ? '?scenario=quota' : ''), {
+function setPurposeControls(isJobLens) {
+  ['failover', 'quota', 'stream'].forEach(id => {
+    const el = byId(id);
+    if (el) el.disabled = isJobLens;
+  });
+}
+async function session(quota = false, purpose = currentPurpose) {
+  const targetPurpose = quota ? 'demo' : purpose;
+  const query = new URLSearchParams();
+  if (quota) query.set('scenario', 'quota');
+  if (targetPurpose === 'joblens') query.set('purpose', 'joblens');
+  const qs = query.toString();
+  const info = await checked(await fetch('/v1/demo/session' + (qs ? '?' + qs : ''), {
     method: 'POST', headers: {'X-Demo-Session': '1'}, cache: 'no-store'
   }));
   token = info.token;
+  currentPurpose = info.purpose === 'joblens' ? 'joblens' : 'demo';
   byId('expires').textContent = `到期：${new Date(info.expires_at).toLocaleTimeString()}`;
-  render('mode', quota ? '模拟 · 零日额度' : '模拟');
+  render('mode', currentPurpose === 'joblens' ? '模拟 · JobLens 单次授权' : (quota ? '模拟 · 零日额度' : '模拟'));
+  setPurposeControls(currentPurpose === 'joblens');
   render('records', '');
   list = cursor = '';
   byId('next').disabled = true;
@@ -134,6 +148,7 @@ async function action(work, update = true) {
     abort = null;
     byId('stop').disabled = true;
     controls.forEach((b, i) => { b.disabled = previous[i]; });
+    setPurposeControls(currentPurpose === 'joblens');
     byId('next').disabled = !cursor;
   }
 }
@@ -151,8 +166,9 @@ on('limit', async () => {
   }
   return last;
 });
-on('quota', async () => { await session(true); return chat(); });
-on('reset', async () => { await session(); status('已新建独立会话。'); }, false);
+on('quota', async () => { await session(true, 'demo'); return chat(); });
+on('reset', async () => { await session(false, currentPurpose); status(currentPurpose === 'joblens' ? '已重置 JobLens 单次会话。' : '已新建独立会话。'); }, false);
+on('reset-joblens', async () => { await session(false, 'joblens'); status('已新建 JobLens 单次授权会话（禁用主备切换与零配额降级）。'); }, false);
 on('requests', () => page('/v1/requests'), false);
 on('ledger', () => page('/v1/credits/ledger'), false);
 on('next', () => page(list, cursor), false);

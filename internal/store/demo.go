@@ -6,11 +6,15 @@ import (
 )
 
 func (s *Store) CreateDemo(ctx context.Context, name, hash string, limit int) (time.Time, error) {
+	return s.CreateDemoWithPolicy(ctx, name, hash, limit, 2, "fallback_mock")
+}
+
+func (s *Store) CreateDemoWithPolicy(ctx context.Context, name, hash string, limit, maxAttempts int, onQuota string) (time.Time, error) {
 	var expiry time.Time
 	err := s.DB.QueryRowContext(ctx, `INSERT INTO api_keys
    (name,key_hash,rpm_limit,daily_quota_limit,on_quota_exceeded,credit_balance,max_attempts,expires_at)
-   VALUES ($1,$2,5,$3,'fallback_mock',100,2,now()+interval '30 minutes')
-   RETURNING expires_at`, name, hash, limit).Scan(&expiry)
+   VALUES ($1,$2,5,$3,$4,100,$5,now()+interval '30 minutes')
+   RETURNING expires_at`, name, hash, limit, onQuota, maxAttempts).Scan(&expiry)
 	return expiry, err
 }
 

@@ -169,3 +169,105 @@ func TestDemoSessions(t *testing.T) {
 		t.Fatalf("expected cleanup to retain only the pending visitor: count=%d err=%v", count, err)
 	}
 }
+
+func TestJobLensSingleAttemptSession(t *testing.T) {
+	ctx := testContext(t)
+	s, cache := dependencies(t, ctx)
+	must(t, s.Init(ctx, testSeeds(t)))
+
+	var primaryCalls, fallbackCalls atomic.Int32
+	primaryFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer primaryFail.Close()
+	fallbackOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"fb"}}],"usage":{"prompt_tokens":10,"completion_tokens":20}}`))
+	}))
+	defer fallbackOK.Close()
+
+	pClient, err := upstream.NewLocal(primaryFail.URL+"/v1", time.Second)
+	must(t, err)
+	fClient, err := upstream.NewLocal(fallbackOK.URL+"/v1", time.Second)
+	must(t, err)
+
+	// Built-in public demo must reject purpose=joblens; real mode has no route (404).
+	pub := newDemo(s, cache, "test:pub:"+randomID(t), config.DefaultLimits())
+	req := httptest.NewRequest(http.MethodPost, "/v1/demo/session?purpose=joblens", nil).WithContext(ctx)
+	req.Header.Set("X-Demo-Session", "1")
+	w := httptest.NewRecorder()
+	pub.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("public demo must reject purpose=joblens, got %d", w.Code)
+	}
+	real := newChatWithPrefix(s, cache, false, true, pClient, fClient, config.DefaultLimits(), "test:real:"+randomID(t))
+	req = httptest.NewRequest(http.MethodPost, "/v1/demo/session?purpose=joblens", nil).WithContext(ctx)
+	req.Header.Set("X-Demo-Session", "1")
+	w = httptest.NewRecorder()
+	real.ServeHTTP(w, req)
+	if w.Code != 404 {
+		t.Fatalf("real mode must not expose demo session route, got %d", w.Code)
+	}
+
+	// Loopback local mock console supports purpose=joblens with max_attempts=1, reject on quota.
+	limits := config.DefaultLimits()
+	limits.DemoIssueIPRPM = 20
+	h := newChatWithPrefix(s, cache, true, true, pClient, fClient, limits, "test:jl:"+randomID(t))
+	issue := func(query string, want int) map[string]any {
+		r := httptest.NewRequest(http.MethodPost, "/v1/demo/session"+query, nil).WithContext(ctx)
+		r.Header.Set("X-Demo-Session", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Fatalf("POST /v1/demo/session%s: got %d (%s), want %d", query, rec.Code, rec.Body, want)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	issue("?purpose=joblens&scenario=quota", 400)
+	issue("?purpose=unknown", 400)
+	jl := issue("?purpose=joblens", 201)
+	if jl["purpose"] != "joblens" || jl["max_attempts"] != float64(1) || jl["on_quota_exceeded"] != "reject" {
+		t.Fatalf("unexpected joblens session policy: %+v", jl)
+	}
+	jlTok := jl["token"].(string)
+	t.Cleanup(func() { cache.Del(context.Background(), authPrefix+config.KeyHash(jlTok)) })
+
+	// Fault injection headers must be blocked on joblens session.
+	rInj := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(sample)).WithContext(ctx)
+	rInj.Header.Set("Authorization", "Bearer "+jlTok)
+	rInj.Header.Set("X-Mock-Scenario", "primary_503")
+	wInj := httptest.NewRecorder()
+	h.ServeHTTP(wInj, rInj)
+	if wInj.Code != 400 || primaryCalls.Load() != 0 || fallbackCalls.Load() != 0 {
+		t.Fatalf("fault injection must be rejected with 0 calls: code=%d p=%d f=%d", wInj.Code, primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// Primary 503 on joblens session: primary=1, fallback=0, full refund (balance stays 100).
+	rCall := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(sample)).WithContext(ctx)
+	rCall.Header.Set("Authorization", "Bearer "+jlTok)
+	wCall := httptest.NewRecorder()
+	h.ServeHTTP(wCall, rCall)
+	if wCall.Code != 502 || primaryCalls.Load() != 1 || fallbackCalls.Load() != 0 || wCall.Header().Get("X-Credits-Remaining") != "100" {
+		t.Fatalf("joblens primary fail: code=%d p=%d f=%d bal=%s", wCall.Code, primaryCalls.Load(), fallbackCalls.Load(), wCall.Header().Get("X-Credits-Remaining"))
+	}
+
+	// Ordinary demo session still fails over to fallback (primary +1, fallback +1).
+	ord := issue("", 201)
+	ordTok := ord["token"].(string)
+	t.Cleanup(func() { cache.Del(context.Background(), authPrefix+config.KeyHash(ordTok)) })
+	rOrd := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(sample)).WithContext(ctx)
+	rOrd.Header.Set("Authorization", "Bearer "+ordTok)
+	wOrd := httptest.NewRecorder()
+	h.ServeHTTP(wOrd, rOrd)
+	if wOrd.Code != 200 || primaryCalls.Load() != 2 || fallbackCalls.Load() != 1 || wOrd.Header().Get("X-Gateway-Attempts") != "2" {
+		t.Fatalf("ordinary failover broken: code=%d p=%d f=%d att=%s", wOrd.Code, primaryCalls.Load(), fallbackCalls.Load(), wOrd.Header().Get("X-Gateway-Attempts"))
+	}
+	// Session isolation: ordinary session cannot see JobLens session ledger/requests.
+	if data := get(t, h, "/v1/requests", ordTok, 200); strings.Count(data, `"request_id"`) != 1 {
+		t.Fatalf("cross-session request visibility leak: %s", data)
+	}
+}

@@ -54,7 +54,14 @@ func asset(media string, body []byte) http.HandlerFunc {
 
 func (p *pipeline) createDemo(w http.ResponseWriter, r *http.Request) {
 	scenario := r.URL.Query().Get("scenario")
-	if r.Header.Get("X-Demo-Session") != "1" || (scenario != "" && scenario != "quota") {
+	purpose := r.URL.Query().Get("purpose")
+	if purpose == "" {
+		purpose = "demo"
+	}
+	if r.Header.Get("X-Demo-Session") != "1" ||
+		(scenario != "" && scenario != "quota") ||
+		(purpose != "demo" && purpose != "joblens") ||
+		(purpose == "joblens" && (!p.localConsole || scenario != "")) {
 		failure(w, 400, "invalid_request", "无效的演示会话请求。")
 		return
 	}
@@ -90,16 +97,25 @@ func (p *pipeline) createDemo(w http.ResponseWriter, r *http.Request) {
 	}
 	token := hex.EncodeToString(raw[:])
 	digest := config.KeyHash(token)
-	limit := 20
+	limit, maxAttempts, onQuota, prefix := 20, 2, "fallback_mock", "visitor-"
 	if scenario == "quota" {
 		limit = 0
 	}
-	expiry, err := p.store.CreateDemo(ctx, "visitor-"+digest[:16], digest, limit)
+	if purpose == "joblens" {
+		limit, maxAttempts, onQuota, prefix = 20, 1, "reject", "joblens-session-"
+	}
+	expiry, err := p.store.CreateDemoWithPolicy(ctx, prefix+digest[:16], digest, limit, maxAttempts, onQuota)
 	if err != nil {
 		unavailable(w)
 		return
 	}
-	writeJSON(w, 201, map[string]any{"token": token, "expires_at": expiry})
+	writeJSON(w, 201, map[string]any{
+		"token":             token,
+		"expires_at":        expiry,
+		"purpose":           purpose,
+		"max_attempts":      maxAttempts,
+		"on_quota_exceeded": onQuota,
+	})
 }
 
 // The built-in mock never sends the operator's or visitor's input outside

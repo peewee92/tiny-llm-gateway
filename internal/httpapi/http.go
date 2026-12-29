@@ -58,7 +58,8 @@ func NewChatWithLimits(s *store.Store, cache *redis.Client, mock, localConsole b
 func newChatWithPrefix(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client, limits config.Limits, prefix string) http.Handler {
 	m := &Metrics{}
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
-		filter: moderation.FromEnv(), mock: mock, primary: remoteAttempt(primary), fallback: remoteAttempt(fallback),
+		filter: moderation.FromEnv(), mock: mock, localConsole: mock && localConsole,
+		primary: remoteAttempt(primary), fallback: remoteAttempt(fallback),
 		metrics: m, limits: limits}
 	if mock && localConsole {
 		send := p.primary

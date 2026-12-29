@@ -3,7 +3,7 @@
 <title>tiny-llm-gateway · 模拟调试台</title><link rel="stylesheet" href="/demo.css"><script src="/demo.js" defer></script></head>
 <body><main>
 <header><p class="eyebrow">TINY LLM GATEWAY</p><h1>模型网关调试台</h1><p>模拟上游 · 独立临时会话 · 不调用真实模型</p></header>
-<section class="balance" aria-label="会话状态"><div><span>可用积分</span><strong id="balance">—</strong></div><div><span>当前模式</span><strong id="mode">模拟</strong><small id="expires">正在建立会话</small></div><button id="reset">新建普通会话</button></section>
+<section class="balance" aria-label="会话状态"><div><span>可用积分</span><strong id="balance">—</strong></div><div><span>当前模式</span><strong id="mode">模拟</strong><small id="expires">正在建立会话</small></div><div class="actions"><button id="reset">重置当前会话</button><button id="reset-joblens">新建 JobLens 单次会话</button></div></section>
 <section class="card">
 <h2>发起请求</h2><label for="prompt">模拟提示词</label><textarea id="prompt" rows="3" maxlength="4000">请给出三点岗位解析建议。</textarea>
 <div class="actions"><button id="send" class="primary">发送请求</button><button id="stream">流式生成</button><button id="stop" disabled>停止生成</button></div>

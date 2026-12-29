@@ -33,6 +33,7 @@ type pipeline struct {
 	guard             *ratelimit.Guard
 	filter            *moderation.Filter
 	mock              bool
+	localConsole      bool
 	primary, fallback attempt
 	send              func(context.Context, dispatch) store.Outcome
 	metrics           *Metrics
@@ -152,6 +153,9 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		(r.Header.Values("Idempotency-Key") != nil && (req.stream || !validIdempotency.MatchString(idem))) ||
 		len(r.Header.Values("X-Mock-Scenario")) > 1 ||
 		(scenario != "" && (!p.mock || (scenario != "primary_429" && scenario != "primary_503" && scenario != "slow_stream"))) {
+		return failed(400, "invalid_request")
+	}
+	if scenario != "" && key.ExpiresAt != nil && key.OnQuotaExceeded == "reject" {
 		return failed(400, "invalid_request")
 	}
 	if scenario == "slow_stream" && !req.stream {
