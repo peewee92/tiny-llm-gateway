@@ -34,6 +34,15 @@ type Metrics struct {
 	rejectRPM                    atomic.Int64
 	rejectDailyQuota             atomic.Int64
 	rejectConcurrency            atomic.Int64
+	rejectQueueFull              atomic.Int64
+	rejectQueueTimeout           atomic.Int64
+	chatQueueWaiting             atomic.Int64
+	chatQueueWaitCount           atomic.Int64
+	chatQueueWaitSumUS           atomic.Int64
+	chatQueueWaitLE10MS          atomic.Int64
+	chatQueueWaitLE100MS         atomic.Int64
+	chatQueueWaitGT100MS         atomic.Int64
+	completeRetryTotal           atomic.Int64
 	readRejectGlobal             atomic.Int64
 	readRejectRPM                atomic.Int64
 	readRejectConcurrency        atomic.Int64
@@ -91,6 +100,15 @@ type MetricsSnapshot struct {
 	RejectRPM                    int64
 	RejectDailyQuota             int64
 	RejectConcurrency            int64
+	RejectQueueFull              int64
+	RejectQueueTimeout           int64
+	ChatQueueWaiting             int64
+	ChatQueueWaitCount           int64
+	ChatQueueWaitSumUS           int64
+	ChatQueueWaitLE10MS          int64
+	ChatQueueWaitLE100MS         int64
+	ChatQueueWaitGT100MS         int64
+	CompleteRetryTotal           int64
 	ReadRejectGlobal             int64
 	ReadRejectRPM                int64
 	ReadRejectConcurrency        int64
@@ -167,6 +185,38 @@ func (m *Metrics) recordRequestIDFailure() {
 	}
 	m.skippedDispatch.Add(1)
 	m.rejectServiceUnavailable.Add(1)
+}
+
+func (m *Metrics) recordQueueWait(d time.Duration) {
+	if m == nil {
+		return
+	}
+	us := max(int64(0), d.Microseconds())
+	m.chatQueueWaitCount.Add(1)
+	m.chatQueueWaitSumUS.Add(us)
+	switch {
+	case us <= 10000:
+		m.chatQueueWaitLE10MS.Add(1)
+	case us <= 100000:
+		m.chatQueueWaitLE100MS.Add(1)
+	default:
+		m.chatQueueWaitGT100MS.Add(1)
+	}
+}
+
+func (m *Metrics) enterQueue() func() {
+	if m == nil {
+		return func() {}
+	}
+	m.chatQueueWaiting.Add(1)
+	return func() { m.chatQueueWaiting.Add(-1) }
+}
+
+func (m *Metrics) recordCompleteRetry() {
+	if m == nil {
+		return
+	}
+	m.completeRetryTotal.Add(1)
 }
 
 func (m *Metrics) recordReadRejected(reason string) {
@@ -329,6 +379,12 @@ func (m *Metrics) recordChatResult(out result, ctxCancelled bool) {
 	case "concurrency":
 		m.rejectConcurrency.Add(1)
 		return
+	case "queue_full":
+		m.rejectQueueFull.Add(1)
+		return
+	case "queue_timeout":
+		m.rejectQueueTimeout.Add(1)
+		return
 	}
 	switch out.Code {
 	case "content_blocked":
@@ -364,6 +420,15 @@ func (m *Metrics) Snapshot(db *sql.DB) MetricsSnapshot {
 		RejectRPM:                    m.rejectRPM.Load(),
 		RejectDailyQuota:             m.rejectDailyQuota.Load(),
 		RejectConcurrency:            m.rejectConcurrency.Load(),
+		RejectQueueFull:              m.rejectQueueFull.Load(),
+		RejectQueueTimeout:           m.rejectQueueTimeout.Load(),
+		ChatQueueWaiting:             m.chatQueueWaiting.Load(),
+		ChatQueueWaitCount:           m.chatQueueWaitCount.Load(),
+		ChatQueueWaitSumUS:           m.chatQueueWaitSumUS.Load(),
+		ChatQueueWaitLE10MS:          m.chatQueueWaitLE10MS.Load(),
+		ChatQueueWaitLE100MS:         m.chatQueueWaitLE100MS.Load(),
+		ChatQueueWaitGT100MS:         m.chatQueueWaitGT100MS.Load(),
+		CompleteRetryTotal:           m.completeRetryTotal.Load(),
 		ReadRejectGlobal:             m.readRejectGlobal.Load(),
 		ReadRejectRPM:                m.readRejectRPM.Load(),
 		ReadRejectConcurrency:        m.readRejectConcurrency.Load(),
@@ -432,6 +497,15 @@ func (m *Metrics) LogSummary(db *sql.DB) {
 		"reject_rpm", s.RejectRPM,
 		"reject_daily_quota", s.RejectDailyQuota,
 		"reject_concurrency", s.RejectConcurrency,
+		"reject_queue_full", s.RejectQueueFull,
+		"reject_queue_timeout", s.RejectQueueTimeout,
+		"chat_queue_waiting", s.ChatQueueWaiting,
+		"chat_queue_wait_count", s.ChatQueueWaitCount,
+		"chat_queue_wait_sum_us", s.ChatQueueWaitSumUS,
+		"chat_queue_wait_le_10ms", s.ChatQueueWaitLE10MS,
+		"chat_queue_wait_le_100ms", s.ChatQueueWaitLE100MS,
+		"chat_queue_wait_gt_100ms", s.ChatQueueWaitGT100MS,
+		"complete_retry_total", s.CompleteRetryTotal,
 		"read_reject_global", s.ReadRejectGlobal,
 		"read_reject_rpm", s.ReadRejectRPM,
 		"read_reject_concurrency", s.ReadRejectConcurrency,

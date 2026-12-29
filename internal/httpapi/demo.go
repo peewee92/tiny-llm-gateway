@@ -30,7 +30,7 @@ func newDemo(s *store.Store, cache *redis.Client, prefix string, limits config.L
 	limits = normalizeLimits(limits)
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
 		filter: moderation.FromEnv(), mock: true, primary: demoAttempt, fallback: demoAttempt,
-		metrics: m, limits: limits}
+		metrics: m, limits: limits, limiter: newLimiter(limits, m)}
 	return newHandler(s, cache, m, limits, prefix, p.serve, p.demoRoutes)
 }
 

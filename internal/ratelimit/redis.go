@@ -54,6 +54,89 @@ end
 return {full and 2 or 0,math.max(0,rpm-count)}
 `)
 
+var reserveRPM = redis.NewScript(`
+local rpm, minuteEnd = tonumber(ARGV[1]), tonumber(ARGV[2])
+local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+if count >= rpm then return {1, 0} end
+count = redis.call('INCR', KEYS[1])
+if count == 1 then redis.call('EXPIREAT', KEYS[1], minuteEnd) end
+return {0, math.max(0, rpm - count)}
+`)
+
+var reserveDay = redis.NewScript(`
+local now, limit, dayEnd, baseline =
+    tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+if limit < 0 then return 0 end
+local base = redis.call('ZRANGE', KEYS[1], 0, 0)[1]
+if not base then
+    if baseline < 0 then return -1 end
+    redis.call('ZADD', KEYS[1], 0, tostring(baseline))
+    redis.call('EXPIREAT', KEYS[1], dayEnd)
+    base = baseline
+end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], 1, now)
+if tonumber(base) + redis.call('ZCARD', KEYS[1]) - 1 >= limit then return 2 end
+redis.call('ZADD', KEYS[1], 'NX', now + 30, ARGV[5])
+return 0
+`)
+
+// ReserveRPM checks and increments only the per-key minute bucket so replays
+// and content-blocked requests keep occupying RPM without reserving daily quota.
+func (g *Guard) ReserveRPM(ctx context.Context, key store.Key, now time.Time) (Ticket, error) {
+	minute := now.UTC().Truncate(time.Minute)
+	minuteEnd := minute.Unix() + 60
+	minuteKey := fmt.Sprintf("%s:{%d}:m:%d", g.Prefix, key.ID, minute.Unix())
+	resp, err := reserveRPM.Run(ctx, g.Redis, []string{minuteKey}, key.RPMLimit, minuteEnd).Int64Slice()
+	if err != nil {
+		return Ticket{}, err
+	}
+	return Ticket{
+		RPMFull:    resp[0] == 1,
+		Remaining:  resp[1],
+		Reset:      minuteEnd,
+		RetryAfter: max(int64(1), minuteEnd-now.Unix()),
+	}, nil
+}
+
+// ReserveDay reserves a provisional daily-quota slot only after replay checks
+// and concurrency/queue acquisition succeed.
+func (g *Guard) ReserveDay(ctx context.Context, key store.Key, id string, attempt int, mock bool, now time.Time) (Ticket, error) {
+	var ticket Ticket
+	if id == "" || attempt < 1 || attempt > 2 || attempt > key.MaxAttempts {
+		return ticket, store.ErrDispatchDenied
+	}
+	if key.DailyQuotaLimit == nil {
+		return ticket, nil
+	}
+	limit := *key.DailyQuotaLimit
+	day := now.UTC().Truncate(24 * time.Hour)
+	dayEnd := day.Unix() + 86400
+	dayKey := fmt.Sprintf("%s:{%d}:d:%t:%d", g.Prefix, key.ID, mock, day.Unix())
+	member := fmt.Sprintf("%s:%d", id, attempt)
+	run := func(base int64) (int64, error) {
+		return reserveDay.Run(ctx, g.Redis, []string{dayKey}, now.Unix(), limit, dayEnd, base, member).Int64()
+	}
+	code, err := run(-1)
+	if err != nil {
+		return ticket, err
+	}
+	if code == -1 {
+		base, err := g.Store.DayUsage(ctx, key.ID, day, mock)
+		if err != nil {
+			return ticket, err
+		}
+		code, err = run(base)
+		if err != nil {
+			return ticket, err
+		}
+	}
+	ticket.DayFull = code == 2
+	if code == 0 {
+		ticket.client, ticket.dayKey, ticket.member, ticket.until = g.Redis, dayKey, member, dayEnd
+	}
+	return ticket, nil
+}
+
 func (g *Guard) Reserve(ctx context.Context, key store.Key, id string, attempt int, mock bool, now time.Time) (Ticket, error) {
 	var ticket Ticket
 	if id == "" || attempt < 1 || attempt > 2 || attempt > key.MaxAttempts {

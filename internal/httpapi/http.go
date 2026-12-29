@@ -55,12 +55,28 @@ func NewChatWithLimits(s *store.Store, cache *redis.Client, mock, localConsole b
 	return newChatWithPrefix(s, cache, mock, localConsole, primary, fallback, limits, "tiny:quota:v1")
 }
 
+func newLimiter(limits config.Limits, m *Metrics) *ratelimit.Limiter {
+	lim := ratelimit.NewLimiter(ratelimit.ConcurrencyConfig{
+		GlobalMax:        limits.ChatGlobalMax,
+		DemoKeyMax:       limits.ChatDemoKeyMax,
+		KeyMax:           limits.ChatKeyMax,
+		QueueCapacity:    limits.ChatQueueCapacity,
+		QueueMaxWait:     time.Duration(limits.ChatQueueMaxWaitMS) * time.Millisecond,
+		QueueAllowedKeys: limits.ChatQueueAllowedKeys,
+	})
+	if m != nil {
+		lim.OnWait = func(delta int64) { m.chatQueueWaiting.Add(delta) }
+	}
+	return lim
+}
+
 func newChatWithPrefix(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client, limits config.Limits, prefix string) http.Handler {
 	m := &Metrics{}
+	limits = normalizeLimits(limits)
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
 		filter: moderation.FromEnv(), mock: mock, localConsole: mock && localConsole,
 		primary: remoteAttempt(primary), fallback: remoteAttempt(fallback),
-		metrics: m, limits: limits}
+		metrics: m, limits: limits, limiter: newLimiter(limits, m)}
 	if mock && localConsole {
 		send := p.primary
 		p.primary = func(ctx context.Context, d dispatch, emit func([]byte) error) (store.Outcome, error) {
@@ -130,6 +146,21 @@ func normalizeLimits(limits config.Limits) config.Limits {
 	}
 	if limits.SummaryMaxInflight <= 0 || limits.SummaryMaxInflight > limits.ReadMaxInflight {
 		limits.SummaryMaxInflight = min(d.SummaryMaxInflight, limits.ReadMaxInflight)
+	}
+	if limits.ChatGlobalMax <= 0 {
+		limits.ChatGlobalMax = d.ChatGlobalMax
+	}
+	if limits.ChatDemoKeyMax <= 0 {
+		limits.ChatDemoKeyMax = d.ChatDemoKeyMax
+	}
+	if limits.ChatKeyMax <= 0 {
+		limits.ChatKeyMax = d.ChatKeyMax
+	}
+	if limits.ChatQueueCapacity < 0 {
+		limits.ChatQueueCapacity = 0
+	}
+	if limits.ChatQueueMaxWaitMS <= 0 {
+		limits.ChatQueueMaxWaitMS = d.ChatQueueMaxWaitMS
 	}
 	return limits
 }

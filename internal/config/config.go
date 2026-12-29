@@ -25,20 +25,26 @@ type SeedHashes struct {
 // Zero-trust defaults: forwarded headers are ignored unless TrustedProxyCIDRs
 // and TrustedProxyHops are both explicitly configured.
 type Limits struct {
-	DemoIssueGlobalRPM  int
-	DemoIssueIPRPM      int
-	DemoIssueIPLimitOn  bool
-	GlobalChatRPM       int
-	GlobalReadRPM       int
-	KeyReadRPM          int
-	GlobalSummaryRPM    int
-	KeySummaryRPM       int
-	AuthMaxInflight     int
-	AuthMaxMissInflight int
-	ReadMaxInflight     int
-	SummaryMaxInflight  int
-	TrustedProxyCIDRs   []netip.Prefix
-	TrustedProxyHops    int
+	DemoIssueGlobalRPM   int
+	DemoIssueIPRPM       int
+	DemoIssueIPLimitOn   bool
+	GlobalChatRPM        int
+	GlobalReadRPM        int
+	KeyReadRPM           int
+	GlobalSummaryRPM     int
+	KeySummaryRPM        int
+	AuthMaxInflight      int
+	AuthMaxMissInflight  int
+	ReadMaxInflight      int
+	SummaryMaxInflight   int
+	TrustedProxyCIDRs    []netip.Prefix
+	TrustedProxyHops     int
+	ChatGlobalMax        int
+	ChatDemoKeyMax       int
+	ChatKeyMax           int
+	ChatQueueCapacity    int
+	ChatQueueMaxWaitMS   int
+	ChatQueueAllowedKeys map[int64]bool
 }
 
 func DefaultLimits() Limits {
@@ -55,6 +61,11 @@ func DefaultLimits() Limits {
 		AuthMaxMissInflight: 8,
 		ReadMaxInflight:     4,
 		SummaryMaxInflight:  2,
+		ChatGlobalMax:       16,
+		ChatDemoKeyMax:      2,
+		ChatKeyMax:          6,
+		ChatQueueCapacity:   0,
+		ChatQueueMaxWaitMS:  800,
 	}
 }
 
@@ -102,11 +113,33 @@ func LoadLimits() (Limits, error) {
 		{"AUTH_MAX_MISS_INFLIGHT", &l.AuthMaxMissInflight},
 		{"READ_MAX_INFLIGHT", &l.ReadMaxInflight},
 		{"SUMMARY_MAX_INFLIGHT", &l.SummaryMaxInflight},
+		{"CHAT_GLOBAL_MAX_INFLIGHT", &l.ChatGlobalMax},
+		{"CHAT_DEMO_KEY_MAX_INFLIGHT", &l.ChatDemoKeyMax},
+		{"CHAT_KEY_MAX_INFLIGHT", &l.ChatKeyMax},
+		{"CHAT_QUEUE_MAX_WAIT_MS", &l.ChatQueueMaxWaitMS},
 	} {
 		*spec.dst, err = envPositiveInt(spec.name, *spec.dst)
 		if err != nil {
 			return Limits{}, err
 		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("CHAT_QUEUE_CAPACITY")); raw != "" {
+		capVal, cerr := strconv.Atoi(raw)
+		if cerr != nil || capVal < 0 {
+			return Limits{}, errors.New("CHAT_QUEUE_CAPACITY must be a non-negative integer")
+		}
+		l.ChatQueueCapacity = capVal
+	}
+	if raw := strings.TrimSpace(os.Getenv("CHAT_QUEUE_ALLOWED_KEY_IDS")); raw != "" {
+		allowed := make(map[int64]bool)
+		for _, part := range strings.Split(raw, ",") {
+			idVal, ierr := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+			if ierr != nil || idVal <= 0 {
+				return Limits{}, errors.New("CHAT_QUEUE_ALLOWED_KEY_IDS must contain positive integer key IDs")
+			}
+			allowed[idVal] = true
+		}
+		l.ChatQueueAllowedKeys = allowed
 	}
 	if l.SummaryMaxInflight > l.ReadMaxInflight {
 		return Limits{}, errors.New("SUMMARY_MAX_INFLIGHT must not exceed READ_MAX_INFLIGHT")

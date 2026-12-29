@@ -9,9 +9,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"tiny-llm-gateway/internal/config"
 	"tiny-llm-gateway/internal/moderation"
@@ -38,6 +41,7 @@ type pipeline struct {
 	send              func(context.Context, dispatch) store.Outcome
 	metrics           *Metrics
 	limits            config.Limits
+	limiter           *ratelimit.Limiter
 }
 
 type attempt func(context.Context, dispatch, func([]byte) error) (store.Outcome, error)
@@ -189,9 +193,67 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		out.skipBalance = true
 		return out
 	}
-	ticket, err := p.guard.Reserve(ctx, key, row.ID, 1, p.mock, time.Now())
+	// Step 1: per-key minute RPM budget (replays & blocked still occupy RPM).
+	rpmTicket, err := p.guard.ReserveRPM(ctx, key, time.Now())
 	if err != nil {
-		return unavailableResult()
+		out := unavailableResult()
+		out.skipBalance = true
+		return out
+	}
+	h.Set("X-RateLimit-Limit", strconv.Itoa(key.RPMLimit))
+	h.Set("X-RateLimit-Remaining", strconv.FormatInt(rpmTicket.Remaining, 10))
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(rpmTicket.Reset, 10))
+	reject := func(status int, code, reason string) result {
+		if err := p.store.Reject(ctx, row, status, code, time.Since(start).Milliseconds()); err != nil {
+			return unavailableResult()
+		}
+		return result{Outcome: store.Outcome{Status: status, Code: code}, reason: reason}
+	}
+	if rpmTicket.RPMFull {
+		h.Set("Retry-After", strconv.FormatInt(rpmTicket.RetryAfter, 10))
+		return reject(429, "rate_limited", "rpm")
+	}
+	// Step 2: content filter (still logged without charging).
+	if p.filter.Blocked(req.messages) {
+		return reject(400, "content_blocked", "")
+	}
+	// Step 3: bounded idempotency replay lookup BEFORE concurrency/queue and day quota.
+	if idem != "" {
+		replay, err := p.store.LookupReplay(ctx, row)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return replayResult(replay, err)
+		}
+	}
+	// Step 4: dual-level concurrency limit and optional shallow queue (zero DB/quota/hold while waiting).
+	isTemp := key.ExpiresAt != nil
+	releaseSlot, waited, waitDur, slotReason := p.limiter.Acquire(r.Context(), key.ID, isTemp, req.stream)
+	if waited {
+		p.metrics.recordQueueWait(waitDur)
+	}
+	if slotReason != "" {
+		if slotReason == "cancelled" {
+			out := failed(499, "cancelled")
+			out.skipBalance = true
+			return out
+		}
+		h.Set("Retry-After", "1")
+		out := failed(429, "rate_limited")
+		out.reason = slotReason
+		out.skipBalance = true
+		return out
+	}
+	defer releaseSlot()
+	if r.Context().Err() != nil {
+		out := failed(499, "cancelled")
+		out.skipBalance = true
+		return out
+	}
+	// Step 5: reserve UTC daily quota only after acquiring an execution slot.
+	ticket, err := p.guard.ReserveDay(ctx, key, row.ID, 1, p.mock, time.Now())
+	if err != nil {
+		out := unavailableResult()
+		out.skipBalance = true
+		return out
 	}
 	sent := false
 	defer func() {
@@ -205,30 +267,8 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 			slog.Warn("quota_release_failed", "request_id", row.ID)
 		}
 	}()
-	h.Set("X-RateLimit-Limit", strconv.Itoa(key.RPMLimit))
-	h.Set("X-RateLimit-Remaining", strconv.FormatInt(ticket.Remaining, 10))
-	h.Set("X-RateLimit-Reset", strconv.FormatInt(ticket.Reset, 10))
-	reject := func(status int, code, reason string) result {
-		if err := p.store.Reject(ctx, row, status, code, time.Since(start).Milliseconds()); err != nil {
-			return unavailableResult()
-		}
-		return result{Outcome: store.Outcome{Status: status, Code: code}, reason: reason}
-	}
-	if ticket.RPMFull {
-		h.Set("Retry-After", strconv.FormatInt(ticket.RetryAfter, 10))
-		return reject(429, "rate_limited", "rpm")
-	}
-	if p.filter.Blocked(req.messages) {
-		return reject(400, "content_blocked", "")
-	}
 	free := ticket.DayFull && p.mock && key.OnQuotaExceeded == "fallback_mock"
 	if ticket.DayFull && !free {
-		if idem != "" {
-			replay, err := p.store.LookupReplay(ctx, row)
-			if !errors.Is(err, sql.ErrNoRows) {
-				return replayResult(replay, err)
-			}
-		}
 		return reject(429, "rate_limited", "daily_quota")
 	}
 	replay, err := p.store.Claim(ctx, row)
@@ -249,6 +289,10 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		out.LatencyMS = time.Since(start).Milliseconds()
 		out.dispatched = sent
 		settlement, err := p.store.Complete(clean, key.ID, row.ID, out.Outcome)
+		if err != nil && isTransientDBError(err) && clean.Err() == nil {
+			p.metrics.recordCompleteRetry()
+			settlement, err = p.store.Complete(clean, key.ID, row.ID, out.Outcome)
+		}
 		p.metrics.recordComplete(settlement, held, free, out.Outcome, err, cancelObservedAt)
 		if err != nil {
 			slog.Error("request_completion_failed", "request_id", row.ID)
@@ -402,6 +446,25 @@ func (p *pipeline) reserveFallback(ctx context.Context, key store.Key, id string
 	}
 	p.metrics.recordDispatch(2, p.mock, false)
 	return true, nil
+}
+
+func isTransientDBError(err error) bool {
+	if err == nil || errors.Is(err, store.ErrTerminalConflict) || errors.Is(err, store.ErrMissingHold) {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40001", "40P01", "57P03", "53300":
+			return true
+		}
+		if len(pgErr.Code) == 5 && pgErr.Code[:2] == "08" {
+			return true
+		}
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func writeEvent(w http.ResponseWriter, data []byte) error {
