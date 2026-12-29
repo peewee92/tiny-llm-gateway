@@ -71,11 +71,24 @@ func newLimiter(limits config.Limits, m *Metrics) *ratelimit.Limiter {
 }
 
 func newChatWithPrefix(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client, limits config.Limits, prefix string) http.Handler {
+	limits = normalizeLimits(limits)
+	makeBreaker := func() *upstream.Breaker {
+		return upstream.NewBreaker(upstream.BreakerConfig{
+			Enabled:          limits.CircuitBreakerEnabled,
+			FailureThreshold: limits.CircuitBreakerThreshold,
+			Cooldown:         time.Duration(limits.CircuitBreakerCooldownMS) * time.Millisecond,
+		})
+	}
+	return newChatWithBreakers(s, cache, mock, localConsole, primary, fallback, limits, prefix, makeBreaker(), makeBreaker())
+}
+
+func newChatWithBreakers(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client, limits config.Limits, prefix string, primaryBreaker, fallbackBreaker *upstream.Breaker) http.Handler {
 	m := &Metrics{}
 	limits = normalizeLimits(limits)
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
 		filter: moderation.FromEnv(), mock: mock, localConsole: mock && localConsole,
 		primary: remoteAttempt(primary), fallback: remoteAttempt(fallback),
+		primaryBreaker: primaryBreaker, fallbackBreaker: fallbackBreaker,
 		metrics: m, limits: limits, limiter: newLimiter(limits, m)}
 	if mock && localConsole {
 		send := p.primary
@@ -161,6 +174,15 @@ func normalizeLimits(limits config.Limits) config.Limits {
 	}
 	if limits.ChatQueueMaxWaitMS <= 0 {
 		limits.ChatQueueMaxWaitMS = d.ChatQueueMaxWaitMS
+	}
+	if limits.UpstreamMaxIdleConns <= 0 {
+		limits.UpstreamMaxIdleConns = d.UpstreamMaxIdleConns
+	}
+	if limits.CircuitBreakerThreshold <= 0 {
+		limits.CircuitBreakerThreshold = d.CircuitBreakerThreshold
+	}
+	if limits.CircuitBreakerCooldownMS <= 0 {
+		limits.CircuitBreakerCooldownMS = d.CircuitBreakerCooldownMS
 	}
 	return limits
 }

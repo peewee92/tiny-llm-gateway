@@ -3,17 +3,45 @@ package upstream
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
 
 const maxResponse = 1 << 20
+
+// TransportConfig controls connection pooling and handshake bounds without
+// setting http.Client.Timeout (which would truncate long SSE streams).
+type TransportConfig struct {
+	KeepAlive        bool
+	MaxIdleConns     int
+	IdleConnTimeout  time.Duration
+	TLSHandshakeWait time.Duration
+	DialTimeout      time.Duration
+	TLSConfig        *tls.Config
+}
+
+func DefaultTransportConfig() TransportConfig {
+	keepAlive := true
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("UPSTREAM_KEEP_ALIVE"))) {
+	case "0", "false", "off", "no":
+		keepAlive = false
+	}
+	return TransportConfig{
+		KeepAlive:        keepAlive,
+		MaxIdleConns:     16,
+		IdleConnTimeout:  60 * time.Second,
+		TLSHandshakeWait: 3 * time.Second,
+		DialTimeout:      2 * time.Second,
+	}
+}
 
 type Client struct {
 	endpoint   string
@@ -31,19 +59,38 @@ type Usage struct{ Prompt, Completion int64 }
 
 // NewLocal accepts only literal loopback addresses; never follows redirects.
 func NewLocal(base string, timeout time.Duration) (*Client, error) {
+	return NewLocalWithTransport(base, timeout, DefaultTransportConfig())
+}
+
+func NewLocalWithTransport(base string, timeout time.Duration, cfg TransportConfig) (*Client, error) {
 	u, err := parseBase(base)
 	if err != nil || u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback() {
 		return nil, errors.New("mock upstream must be http://<loopback IP>:<port>/v1")
 	}
-	return newClient(u, "", timeout), nil
+	return newClient(u, "", timeout, cfg), nil
 }
 
 func NewReal(base, key string, timeout time.Duration) (*Client, error) {
+	return NewRealWithTransport(base, key, timeout, DefaultTransportConfig())
+}
+
+func NewRealWithTransport(base, key string, timeout time.Duration, cfg TransportConfig) (*Client, error) {
 	u, err := parseBase(base)
 	if err != nil || u.Scheme != "https" || key == "" || strings.ContainsAny(key, " \r\n\t") {
 		return nil, errors.New("real upstream requires a configured HTTPS URL and server key")
 	}
-	return newClient(u, key, timeout), nil
+	return newClient(u, key, timeout, cfg), nil
+}
+
+// NewLocalTLSForTest allows strictly literal loopback HTTPS endpoints for
+// connection-reuse and disconnect-after-POST verification tests without
+// relaxing NewReal or NewLocal production validation.
+func NewLocalTLSForTest(base string, timeout time.Duration, cfg TransportConfig) (*Client, error) {
+	u, err := parseBase(base)
+	if err != nil || u.Scheme != "https" || !net.ParseIP(u.Hostname()).IsLoopback() {
+		return nil, errors.New("test TLS upstream must be https://<loopback IP>:<port>/v1")
+	}
+	return newClient(u, "", timeout, cfg), nil
 }
 
 func parseBase(base string) (*url.URL, error) {
@@ -55,12 +102,45 @@ func parseBase(base string) (*url.URL, error) {
 	return u, nil
 }
 
-func newClient(u *url.URL, key string, timeout time.Duration) *Client {
+func newClient(u *url.URL, key string, timeout time.Duration, cfg TransportConfig) *Client {
+	if cfg.MaxIdleConns <= 0 {
+		cfg.MaxIdleConns = 16
+	}
+	if cfg.IdleConnTimeout <= 0 {
+		cfg.IdleConnTimeout = 60 * time.Second
+	}
+	if cfg.TLSHandshakeWait <= 0 {
+		cfg.TLSHandshakeWait = 3 * time.Second
+	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 2 * time.Second
+	}
+	dialer := &net.Dialer{Timeout: cfg.DialTimeout}
+	if cfg.KeepAlive {
+		dialer.KeepAlive = 30 * time.Second
+	}
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ResponseHeaderTimeout: timeout,
+		TLSHandshakeTimeout:   cfg.TLSHandshakeWait,
+		DisableKeepAlives:     !cfg.KeepAlive,
+		MaxIdleConns:          cfg.MaxIdleConns,
+		MaxIdleConnsPerHost:   cfg.MaxIdleConns,
+		IdleConnTimeout:       cfg.IdleConnTimeout,
+		TLSClientConfig:       cfg.TLSConfig,
+	}
+	// Never set http.Client.Timeout so long SSE streams are never truncated.
 	return &Client{endpoint: u.String() + "/chat/completions", key: key, headerWait: timeout, client: &http.Client{
-		Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
-			ResponseHeaderTimeout: timeout, DisableKeepAlives: true},
+		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
+}
+
+// CloseIdleConnections releases pooled idle connections cleanly on shutdown.
+func (p *Client) CloseIdleConnections() {
+	if p != nil && p.client != nil {
+		p.client.CloseIdleConnections()
+	}
 }
 
 type StatusError int
@@ -71,6 +151,33 @@ func Retryable(err error) bool {
 	var n net.Error
 	return (errors.As(err, &status) && (status == 429 || status >= 500 && status < 600)) ||
 		(errors.As(err, &n) && n.Timeout())
+}
+
+// AttributableFailure returns true only for upstream health failures that should
+// feed the circuit breaker: 5xx, dial/connect/TLS errors, or pre-first-event
+// timeouts. Cancellations, 4xx, and 429 return false.
+func AttributableFailure(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var status StatusError
+	if errors.As(err, &status) {
+		return status >= 500 && status < 600
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var n net.Error
+	if errors.As(err, &n) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
+
+func IsRateLimit429(err error) bool {
+	var status StatusError
+	return errors.As(err, &status) && status == 429
 }
 
 func (p *Client) open(ctx context.Context, body []byte, accept string) (*http.Response, error) {

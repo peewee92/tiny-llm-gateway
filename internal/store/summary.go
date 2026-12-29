@@ -14,6 +14,7 @@ type UsageSummary struct {
 	CancelledCount        int64    `json:"cancelled_count"`
 	BlockedCount          int64    `json:"blocked_count"`
 	FailoverCount         int64    `json:"failover_count"`
+	DirectFallbackCount   int64    `json:"direct_fallback_count"`
 	DegradedMockCount     int64    `json:"degraded_mock_count"`
 	KnownPromptTokens     int64    `json:"known_prompt_tokens"`
 	KnownCompletionTokens int64    `json:"known_completion_tokens"`
@@ -35,6 +36,7 @@ func (s *Store) Summary(ctx context.Context, keyID int64, from, to *time.Time) (
                 count(*) FILTER (WHERE status_code = 499),
                 count(*) FILTER (WHERE error_code = 'content_blocked'),
                 count(*) FILTER (WHERE attempts = 2),
+                count(*) FILTER (WHERE attempts = 1 AND upstream_used IN ('fallback','mock-fallback')),
                 count(*) FILTER (WHERE upstream_used = 'mock-degraded'),
                 coalesce(sum(prompt_tokens) FILTER (WHERE usage_status = 'known'
                     AND upstream_used IN ('primary','fallback')),0)::bigint,
@@ -49,7 +51,7 @@ func (s *Store) Summary(ctx context.Context, keyID int64, from, to *time.Time) (
         ) stats WHERE k.id = $1`, keyID, from, to).Scan(
 		&u.KeyName, &u.CreditBalance, &u.TotalRequests, &u.UpstreamAttempts,
 		&u.SuccessCount, &u.ErrorCount, &u.CancelledCount, &u.BlockedCount, &u.FailoverCount,
-		&u.DegradedMockCount, &u.KnownPromptTokens, &u.KnownCompletionTokens, &u.UnknownUsageCount,
+		&u.DirectFallbackCount, &u.DegradedMockCount, &u.KnownPromptTokens, &u.KnownCompletionTokens, &u.UnknownUsageCount,
 		&u.AvgLatencyMS, &u.P95LatencyMS)
 	return u, err
 }

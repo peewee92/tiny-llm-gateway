@@ -44,10 +44,6 @@ func run(ctx context.Context, port string) error {
 		return errors.New("PORT must be an integer from 1 to 65535")
 	}
 
-	remote, fallback, mock, err := upstreams()
-	if err != nil {
-		return err
-	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -55,6 +51,16 @@ func run(ctx context.Context, port string) error {
 	limits, err := config.LoadLimits()
 	if err != nil {
 		return err
+	}
+	remote, fallback, mock, err := upstreams(limits)
+	if err != nil {
+		return err
+	}
+	if remote != nil {
+		defer remote.CloseIdleConnections()
+	}
+	if fallback != nil {
+		defer fallback.CloseIdleConnections()
 	}
 	pg, err := pgx.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -130,13 +136,20 @@ func run(ctx context.Context, port string) error {
 	return serve(ctx, ln, handler)
 }
 
-func upstreams() (primary, fallback *upstream.Client, mock bool, err error) {
+func upstreams(limits config.Limits) (primary, fallback *upstream.Client, mock bool, err error) {
 	const wait = 5 * time.Second
+	trCfg := upstream.TransportConfig{
+		KeepAlive:        limits.UpstreamKeepAlive,
+		MaxIdleConns:     limits.UpstreamMaxIdleConns,
+		IdleConnTimeout:  60 * time.Second,
+		TLSHandshakeWait: 3 * time.Second,
+		DialTimeout:      2 * time.Second,
+	}
 	switch os.Getenv("UPSTREAM_MODE") {
 	case "", "mock":
 		mock = true
 		if v := os.Getenv("MOCK_UPSTREAM_BASE_URL"); v != "" {
-			primary, err = upstream.NewLocal(v, wait)
+			primary, err = upstream.NewLocalWithTransport(v, wait, trCfg)
 		}
 		if err != nil {
 			return
@@ -146,15 +159,15 @@ func upstreams() (primary, fallback *upstream.Client, mock bool, err error) {
 				err = errors.New("mock fallback requires a primary")
 				return
 			}
-			fallback, err = upstream.NewLocal(v, wait)
+			fallback, err = upstream.NewLocalWithTransport(v, wait, trCfg)
 		}
 	case "real":
-		primary, err = upstream.NewReal(os.Getenv("REAL_UPSTREAM_BASE_URL"), os.Getenv("REAL_UPSTREAM_API_KEY"), wait)
+		primary, err = upstream.NewRealWithTransport(os.Getenv("REAL_UPSTREAM_BASE_URL"), os.Getenv("REAL_UPSTREAM_API_KEY"), wait, trCfg)
 		if err != nil {
 			return
 		}
 		if v := os.Getenv("REAL_FALLBACK_BASE_URL"); v != "" {
-			fallback, err = upstream.NewReal(v, os.Getenv("REAL_FALLBACK_API_KEY"), wait)
+			fallback, err = upstream.NewRealWithTransport(v, os.Getenv("REAL_FALLBACK_API_KEY"), wait, trCfg)
 		}
 	default:
 		err = errors.New("unsupported UPSTREAM_MODE")

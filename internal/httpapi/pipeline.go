@@ -38,6 +38,8 @@ type pipeline struct {
 	mock              bool
 	localConsole      bool
 	primary, fallback attempt
+	primaryBreaker    *upstream.Breaker
+	fallbackBreaker   *upstream.Breaker
 	send              func(context.Context, dispatch) store.Outcome
 	metrics           *Metrics
 	limits            config.Limits
@@ -107,7 +109,11 @@ func (p *pipeline) serve(w http.ResponseWriter, r *http.Request, key store.Key) 
 		if out.reason != "" {
 			details["reason"] = out.reason
 		}
-		failureDetails(w, out.Status, out.Code, errorText(out.Code), details)
+		msg := errorText(out.Code)
+		if out.reason == "circuit_open" {
+			msg = "指定模型暂不可用（熔断保护已开启），请稍后重试。"
+		}
+		failureDetails(w, out.Status, out.Code, msg, details)
 		return
 	}
 	h.Set("Content-Type", "application/json")
@@ -248,6 +254,53 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		out.skipBalance = true
 		return out
 	}
+	// Step 4.5: per-upstream circuit breaker routing (after replay & slot, before daily quota/claim/hold).
+	// Mock fault injection (scenario != "") never enters or feeds breakers.
+	directFallback := false
+	var routeBreaker *upstream.Breaker
+	var routeGen uint64
+	var routeIsProbe bool
+	var probeSettled bool
+	defer func() {
+		if routeIsProbe && !probeSettled && routeBreaker != nil {
+			routeBreaker.ReleaseProbe(routeGen)
+			p.metrics.recordProbeReleased()
+		}
+	}()
+	if p.primary != nil && scenario == "" {
+		pGen, pProbe, pRetry, pOK := p.primaryBreaker.Allow()
+		if pOK {
+			routeBreaker, routeGen, routeIsProbe = p.primaryBreaker, pGen, pProbe
+		} else if key.MaxAttempts >= 2 && p.fallback != nil {
+			fGen, fProbe, fRetry, fOK := p.fallbackBreaker.Allow()
+			if fOK {
+				directFallback = true
+				routeBreaker, routeGen, routeIsProbe = p.fallbackBreaker, fGen, fProbe
+			} else {
+				retry := pRetry
+				if fRetry > 0 && (retry <= 0 || fRetry < retry) {
+					retry = fRetry
+				}
+				if retry < 1 {
+					retry = 1
+				}
+				h.Set("Retry-After", strconv.FormatInt(retry, 10))
+				out := unavailableResult()
+				out.reason = "circuit_open"
+				out.skipBalance = true
+				return out
+			}
+		} else {
+			if pRetry < 1 {
+				pRetry = 1
+			}
+			h.Set("Retry-After", strconv.FormatInt(pRetry, 10))
+			out := unavailableResult()
+			out.reason = "circuit_open"
+			out.skipBalance = true
+			return out
+		}
+	}
 	// Step 5: reserve UTC daily quota only after acquiring an execution slot.
 	ticket, err := p.guard.ReserveDay(ctx, key, row.ID, 1, p.mock, time.Now())
 	if err != nil {
@@ -317,17 +370,31 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 	if !free && ticket.Confirm(ctx, now) != nil {
 		return finish(unavailableResult())
 	}
-	if err := p.store.MarkDispatch(ctx, key.ID, row.ID, 1, now, p.mock, free); err != nil {
-		return finish(unavailableResult())
+	if free {
+		directFallback = false
 	}
-	p.metrics.recordDispatch(1, p.mock, free)
+	if directFallback {
+		if err := p.store.MarkDispatchDirectFallback(ctx, key.ID, row.ID, now, p.mock); err != nil {
+			return finish(unavailableResult())
+		}
+		p.metrics.recordDirectFallback(p.mock)
+	} else {
+		if err := p.store.MarkDispatch(ctx, key.ID, row.ID, 1, now, p.mock, free); err != nil {
+			return finish(unavailableResult())
+		}
+		p.metrics.recordDispatch(1, p.mock, free)
+	}
 	sent = true
 	cancel() // The admission deadline must never truncate an upstream stream.
 	h.Set("X-Gateway-Attempts", "1")
-	h.Set("X-Gateway-Upstream", "primary")
-	if p.mock {
-		h.Set("X-Gateway-Upstream", "mock-primary")
+	upstreamLabel := "primary"
+	if directFallback {
+		upstreamLabel = "fallback"
 	}
+	if p.mock {
+		upstreamLabel = "mock-" + upstreamLabel
+	}
+	h.Set("X-Gateway-Upstream", upstreamLabel)
 	if free {
 		h.Set("X-Gateway-Mode", "quota_fallback_mock")
 		h.Set("X-Gateway-Degraded", "quota_fallback_mock")
@@ -371,28 +438,51 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 			upstreamErr = upstream.StatusError(429)
 		case p.mock && !free && scenario == "primary_503":
 			upstreamErr = upstream.StatusError(503)
+		case directFallback:
+			out, upstreamErr = p.fallback(r.Context(), d, emit)
 		default:
 			out, upstreamErr = p.primary(r.Context(), d, emit)
 		}
-		if upstream.Retryable(upstreamErr) && !streamed && !free && key.MaxAttempts >= 2 &&
+		if !free && scenario == "" && routeBreaker != nil {
+			probeSettled = p.recordBreakerOutcome(routeBreaker, routeGen, routeIsProbe, !directFallback, upstreamErr, streamed, disconnected, r.Context().Err() != nil)
+		}
+		if upstream.Retryable(upstreamErr) && !streamed && !free && !directFallback && key.MaxAttempts >= 2 &&
 			p.fallback != nil && r.Context().Err() == nil {
-			quotaCtx, stop := context.WithTimeout(r.Context(), 5*time.Second)
-			reserved, err := p.reserveFallback(quotaCtx, key, row.ID)
-			stop()
-			if err != nil {
-				return finish(unavailableResult())
+			var fGen uint64
+			var fProbe, fOK bool
+			fOK = true
+			if scenario == "" {
+				fGen, fProbe, _, fOK = p.fallbackBreaker.Allow()
 			}
-			if !reserved {
-				out := failed(429, "rate_limited")
-				out.reason = "daily_quota"
-				return finish(out)
+			if fOK {
+				fSettled := false
+				defer func() {
+					if fProbe && !fSettled && p.fallbackBreaker != nil {
+						p.fallbackBreaker.ReleaseProbe(fGen)
+						p.metrics.recordProbeReleased()
+					}
+				}()
+				quotaCtx, stop := context.WithTimeout(r.Context(), 5*time.Second)
+				reserved, err := p.reserveFallback(quotaCtx, key, row.ID)
+				stop()
+				if err != nil {
+					return finish(unavailableResult())
+				}
+				if !reserved {
+					out := failed(429, "rate_limited")
+					out.reason = "daily_quota"
+					return finish(out)
+				}
+				h.Set("X-Gateway-Attempts", "2")
+				h.Set("X-Gateway-Upstream", "fallback")
+				if p.mock {
+					h.Set("X-Gateway-Upstream", "mock-fallback")
+				}
+				out, upstreamErr = p.fallback(r.Context(), d, emit)
+				if scenario == "" && p.fallbackBreaker != nil {
+					fSettled = p.recordBreakerOutcome(p.fallbackBreaker, fGen, fProbe, false, upstreamErr, streamed, disconnected, r.Context().Err() != nil)
+				}
 			}
-			h.Set("X-Gateway-Attempts", "2")
-			h.Set("X-Gateway-Upstream", "fallback")
-			if p.mock {
-				h.Set("X-Gateway-Upstream", "mock-fallback")
-			}
-			out, upstreamErr = p.fallback(r.Context(), d, emit)
 		}
 		ans := result{Outcome: out}
 		switch {
@@ -446,6 +536,34 @@ func (p *pipeline) reserveFallback(ctx context.Context, key store.Key, id string
 	}
 	p.metrics.recordDispatch(2, p.mock, false)
 	return true, nil
+}
+
+// recordBreakerOutcome updates the breaker only for attributable outcomes.
+// It returns true when the generation's outcome settled the breaker state
+// (success or failure); callers must release unused/unsettled half-open probes.
+func (p *pipeline) recordBreakerOutcome(b *upstream.Breaker, gen uint64, isProbe, isPrimary bool, upstreamErr error, streamed, disconnected, ctxCancelled bool) bool {
+	if b == nil || !b.Enabled() {
+		return false
+	}
+	if ctxCancelled || disconnected {
+		return false
+	}
+	if upstreamErr == nil {
+		b.RecordSuccess(gen)
+		return true
+	}
+	if upstream.IsRateLimit429(upstreamErr) {
+		b.RecordRateLimit429()
+		p.metrics.recordCircuitObserved429()
+		return false
+	}
+	if upstream.AttributableFailure(upstreamErr) && !streamed {
+		if b.RecordFailure(gen) {
+			p.metrics.recordCircuitTrip(isPrimary)
+		}
+		return true
+	}
+	return false
 }
 
 func isTransientDBError(err error) bool {

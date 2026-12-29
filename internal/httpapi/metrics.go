@@ -23,7 +23,6 @@ type ObservedHandler struct {
 
 // Metrics tracks fixed, low-cardinality operational counters only.
 // Request IDs, client addresses, credentials, prompts, and model names are never stored.
-// Queue waiting (Slice 5D) and circuit breaker counters (Slice 5E) are deferred until implemented.
 type Metrics struct {
 	chatInflight atomic.Int64
 
@@ -59,14 +58,20 @@ type Metrics struct {
 	rejectCancelled              atomic.Int64
 	rejectOther                  atomic.Int64
 
-	dispatchPrimary      atomic.Int64
-	dispatchFallback     atomic.Int64
-	dispatchMockPrimary  atomic.Int64
-	dispatchMockFallback atomic.Int64
-	dispatchMockDegraded atomic.Int64
-	failover             atomic.Int64
-	replay               atomic.Int64
-	skippedDispatch      atomic.Int64
+	dispatchPrimary        atomic.Int64
+	dispatchFallback       atomic.Int64
+	dispatchMockPrimary    atomic.Int64
+	dispatchMockFallback   atomic.Int64
+	dispatchMockDegraded   atomic.Int64
+	dispatchDirectFallback atomic.Int64
+	failover               atomic.Int64
+	rejectCircuitOpen      atomic.Int64
+	circuitObserved429     atomic.Int64
+	circuitPrimaryTrips    atomic.Int64
+	circuitFallbackTrips   atomic.Int64
+	circuitProbeReleased   atomic.Int64
+	replay                 atomic.Int64
+	skippedDispatch        atomic.Int64
 
 	settleOK              atomic.Int64
 	refundOK              atomic.Int64
@@ -125,14 +130,20 @@ type MetricsSnapshot struct {
 	RejectCancelled              int64
 	RejectOther                  int64
 
-	DispatchPrimary      int64
-	DispatchFallback     int64
-	DispatchMockPrimary  int64
-	DispatchMockFallback int64
-	DispatchMockDegraded int64
-	Failover             int64
-	Replay               int64
-	SkippedDispatch      int64
+	DispatchPrimary        int64
+	DispatchFallback       int64
+	DispatchMockPrimary    int64
+	DispatchMockFallback   int64
+	DispatchMockDegraded   int64
+	DispatchDirectFallback int64
+	Failover               int64
+	RejectCircuitOpen      int64
+	CircuitObserved429     int64
+	CircuitPrimaryTrips    int64
+	CircuitFallbackTrips   int64
+	CircuitProbeReleased   int64
+	Replay                 int64
+	SkippedDispatch        int64
 
 	SettleOK              int64
 	RefundOK              int64
@@ -272,6 +283,43 @@ func (m *Metrics) recordDispatch(attempt int, mock, free bool) {
 	}
 }
 
+func (m *Metrics) recordDirectFallback(mock bool) {
+	if m == nil {
+		return
+	}
+	if mock {
+		m.dispatchMockFallback.Add(1)
+	} else {
+		m.dispatchFallback.Add(1)
+	}
+	m.dispatchDirectFallback.Add(1)
+}
+
+func (m *Metrics) recordCircuitObserved429() {
+	if m == nil {
+		return
+	}
+	m.circuitObserved429.Add(1)
+}
+
+func (m *Metrics) recordCircuitTrip(primary bool) {
+	if m == nil {
+		return
+	}
+	if primary {
+		m.circuitPrimaryTrips.Add(1)
+	} else {
+		m.circuitFallbackTrips.Add(1)
+	}
+}
+
+func (m *Metrics) recordProbeReleased() {
+	if m == nil {
+		return
+	}
+	m.circuitProbeReleased.Add(1)
+}
+
 func (m *Metrics) recordComplete(e store.Settlement, held, free bool, out store.Outcome, err error, cancelObservedAt time.Time) {
 	if m == nil {
 		return
@@ -385,6 +433,9 @@ func (m *Metrics) recordChatResult(out result, ctxCancelled bool) {
 	case "queue_timeout":
 		m.rejectQueueTimeout.Add(1)
 		return
+	case "circuit_open":
+		m.rejectCircuitOpen.Add(1)
+		return
 	}
 	switch out.Code {
 	case "content_blocked":
@@ -449,7 +500,13 @@ func (m *Metrics) Snapshot(db *sql.DB) MetricsSnapshot {
 		DispatchMockPrimary:          m.dispatchMockPrimary.Load(),
 		DispatchMockFallback:         m.dispatchMockFallback.Load(),
 		DispatchMockDegraded:         m.dispatchMockDegraded.Load(),
+		DispatchDirectFallback:       m.dispatchDirectFallback.Load(),
 		Failover:                     m.failover.Load(),
+		RejectCircuitOpen:            m.rejectCircuitOpen.Load(),
+		CircuitObserved429:           m.circuitObserved429.Load(),
+		CircuitPrimaryTrips:          m.circuitPrimaryTrips.Load(),
+		CircuitFallbackTrips:         m.circuitFallbackTrips.Load(),
+		CircuitProbeReleased:         m.circuitProbeReleased.Load(),
 		Replay:                       m.replay.Load(),
 		SkippedDispatch:              m.skippedDispatch.Load(),
 		SettleOK:                     m.settleOK.Load(),
@@ -526,7 +583,13 @@ func (m *Metrics) LogSummary(db *sql.DB) {
 		"dispatch_mock_primary", s.DispatchMockPrimary,
 		"dispatch_mock_fallback", s.DispatchMockFallback,
 		"dispatch_mock_degraded", s.DispatchMockDegraded,
+		"dispatch_direct_fallback", s.DispatchDirectFallback,
 		"failover_total", s.Failover,
+		"reject_circuit_open", s.RejectCircuitOpen,
+		"circuit_observed_429", s.CircuitObserved429,
+		"circuit_primary_trips", s.CircuitPrimaryTrips,
+		"circuit_fallback_trips", s.CircuitFallbackTrips,
+		"circuit_probe_released", s.CircuitProbeReleased,
 		"replay_total", s.Replay,
 		"skipped_dispatch_total", s.SkippedDispatch,
 		"settle_ok_total", s.SettleOK,

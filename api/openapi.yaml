@@ -95,7 +95,8 @@ paths:
         不尝试再发 HTTP 状态码。已输出的流不重试。
         已启用（Slice 5D）：全局/单密钥在途并发上限（429 concurrency）及默认关闭的可选浅队列（429 queue_full / queue_timeout），
         仅允许经 CHAT_QUEUE_ALLOWED_KEY_IDS 显式指定的长期非流式评测密钥排队，流式与临时会话永不排队。
-        计划（Slice 5E）：增加默认关闭的主备熔断器；单次授权主路开路直接返回 503 circuit_open（零派发、零预扣）；
+        已启用（Slice 5E）：增加默认关闭的连接复用配置与主备独立熔断器（CIRCUIT_BREAKER_ENABLED）；
+        单次授权主路开路直接返回 503 circuit_open（零派发、零预扣）；
         双次策略主开备可用时可直走备用（记 attempts=1、upstream_used=fallback，计一次日配额，禁止再切）。
       parameters:
         - $ref: '#/components/parameters/RequestId'
@@ -246,7 +247,8 @@ paths:
         未知用量只统计已转发且未获得用量的请求。没有记录时平均延迟和 P95 均为 null。
         升级说明（自 Slice 5B 起已生效）：无参查询从全历史改为默认最近 30 天、单次最大 90 天
         （仅传 to 回溯 30 天，仅传 from 截至当前；恰好 90 天允许，空区间、起止倒置或超过 90 天返回 400，不静默截断）。
-        计划（Slice 5E）：熔断直备（attempts=1、upstream_used=fallback）单独计数，不计入 failover_count 的两次尝试口径。
+        已启用（Slice 5E）：熔断直备（attempts=1、upstream_used=fallback/mock-fallback）在 direct_fallback_count 单独计数，
+        不计入 failover_count 的两次尝试口径。
       x-slice: 1
       parameters:
         - $ref: '#/components/parameters/RequestId'
@@ -488,7 +490,7 @@ components:
       description: |
         依赖服务不可用或路由熔断开路，拒绝转发。
         - 依赖异常（已生效：PostgreSQL/Redis 故障或启动中断，当前 details 为空对象，不得仅凭 503 推断未派发）
-        - circuit_open（计划 5E：details.reason=circuit_open，单次授权主路开路或主备双开，零派发、零预扣）
+        - circuit_open（已启用 Slice 5E，默认关闭：details.reason=circuit_open，单次授权主路开路或主备双开，零派发、零预扣，含 Retry-After 建议）
       headers:
         X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
         X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
@@ -496,6 +498,7 @@ components:
         X-Gateway-Mode: { $ref: '#/components/headers/X-Gateway-Mode' }
         X-Gateway-Degraded: { $ref: '#/components/headers/X-Gateway-Degraded' }
         X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+        Retry-After: { $ref: '#/components/headers/Retry-After' }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -636,7 +639,7 @@ components:
     UsageSummary:
       type: object
       required: [key_name, total_requests, upstream_attempts, success_count, error_count,
-        cancelled_count, blocked_count, failover_count, degraded_mock_count,
+        cancelled_count, blocked_count, failover_count, direct_fallback_count, degraded_mock_count,
         known_prompt_tokens, known_completion_tokens, unknown_usage_count,
         avg_latency_ms, p95_latency_ms, credit_balance]
       properties:
@@ -648,6 +651,7 @@ components:
         cancelled_count: { $ref: '#/components/schemas/Count' }
         blocked_count: { $ref: '#/components/schemas/Count' }
         failover_count: { $ref: '#/components/schemas/Count' }
+        direct_fallback_count: { $ref: '#/components/schemas/Count' }
         degraded_mock_count: { $ref: '#/components/schemas/Count' }
         known_prompt_tokens: { $ref: '#/components/schemas/Count' }
         known_completion_tokens: { $ref: '#/components/schemas/Count' }

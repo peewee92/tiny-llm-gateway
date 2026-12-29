@@ -25,47 +25,57 @@ type SeedHashes struct {
 // Zero-trust defaults: forwarded headers are ignored unless TrustedProxyCIDRs
 // and TrustedProxyHops are both explicitly configured.
 type Limits struct {
-	DemoIssueGlobalRPM   int
-	DemoIssueIPRPM       int
-	DemoIssueIPLimitOn   bool
-	GlobalChatRPM        int
-	GlobalReadRPM        int
-	KeyReadRPM           int
-	GlobalSummaryRPM     int
-	KeySummaryRPM        int
-	AuthMaxInflight      int
-	AuthMaxMissInflight  int
-	ReadMaxInflight      int
-	SummaryMaxInflight   int
-	TrustedProxyCIDRs    []netip.Prefix
-	TrustedProxyHops     int
-	ChatGlobalMax        int
-	ChatDemoKeyMax       int
-	ChatKeyMax           int
-	ChatQueueCapacity    int
-	ChatQueueMaxWaitMS   int
-	ChatQueueAllowedKeys map[int64]bool
+	DemoIssueGlobalRPM       int
+	DemoIssueIPRPM           int
+	DemoIssueIPLimitOn       bool
+	GlobalChatRPM            int
+	GlobalReadRPM            int
+	KeyReadRPM               int
+	GlobalSummaryRPM         int
+	KeySummaryRPM            int
+	AuthMaxInflight          int
+	AuthMaxMissInflight      int
+	ReadMaxInflight          int
+	SummaryMaxInflight       int
+	TrustedProxyCIDRs        []netip.Prefix
+	TrustedProxyHops         int
+	ChatGlobalMax            int
+	ChatDemoKeyMax           int
+	ChatKeyMax               int
+	ChatQueueCapacity        int
+	ChatQueueMaxWaitMS       int
+	ChatQueueAllowedKeys     map[int64]bool
+	UpstreamKeepAlive        bool
+	UpstreamMaxIdleConns     int
+	CircuitBreakerEnabled    bool
+	CircuitBreakerThreshold  int
+	CircuitBreakerCooldownMS int
 }
 
 func DefaultLimits() Limits {
 	return Limits{
-		DemoIssueGlobalRPM:  20,
-		DemoIssueIPRPM:      3,
-		DemoIssueIPLimitOn:  true,
-		GlobalChatRPM:       200,
-		GlobalReadRPM:       120,
-		KeyReadRPM:          60,
-		GlobalSummaryRPM:    30,
-		KeySummaryRPM:       15,
-		AuthMaxInflight:     32,
-		AuthMaxMissInflight: 8,
-		ReadMaxInflight:     4,
-		SummaryMaxInflight:  2,
-		ChatGlobalMax:       16,
-		ChatDemoKeyMax:      2,
-		ChatKeyMax:          6,
-		ChatQueueCapacity:   0,
-		ChatQueueMaxWaitMS:  800,
+		DemoIssueGlobalRPM:       20,
+		DemoIssueIPRPM:           3,
+		DemoIssueIPLimitOn:       true,
+		GlobalChatRPM:            200,
+		GlobalReadRPM:            120,
+		KeyReadRPM:               60,
+		GlobalSummaryRPM:         30,
+		KeySummaryRPM:            15,
+		AuthMaxInflight:          32,
+		AuthMaxMissInflight:      8,
+		ReadMaxInflight:          4,
+		SummaryMaxInflight:       2,
+		ChatGlobalMax:            16,
+		ChatDemoKeyMax:           2,
+		ChatKeyMax:               6,
+		ChatQueueCapacity:        0,
+		ChatQueueMaxWaitMS:       800,
+		UpstreamKeepAlive:        true,
+		UpstreamMaxIdleConns:     16,
+		CircuitBreakerEnabled:    false,
+		CircuitBreakerThreshold:  5,
+		CircuitBreakerCooldownMS: 15000,
 	}
 }
 
@@ -117,6 +127,9 @@ func LoadLimits() (Limits, error) {
 		{"CHAT_DEMO_KEY_MAX_INFLIGHT", &l.ChatDemoKeyMax},
 		{"CHAT_KEY_MAX_INFLIGHT", &l.ChatKeyMax},
 		{"CHAT_QUEUE_MAX_WAIT_MS", &l.ChatQueueMaxWaitMS},
+		{"UPSTREAM_MAX_IDLE_CONNS", &l.UpstreamMaxIdleConns},
+		{"CIRCUIT_BREAKER_FAILURE_THRESHOLD", &l.CircuitBreakerThreshold},
+		{"CIRCUIT_BREAKER_COOLDOWN_MS", &l.CircuitBreakerCooldownMS},
 	} {
 		*spec.dst, err = envPositiveInt(spec.name, *spec.dst)
 		if err != nil {
@@ -145,6 +158,14 @@ func LoadLimits() (Limits, error) {
 		return Limits{}, errors.New("SUMMARY_MAX_INFLIGHT must not exceed READ_MAX_INFLIGHT")
 	}
 	l.DemoIssueIPLimitOn, err = envBool("DEMO_ISSUE_IP_LIMIT_ENABLED", l.DemoIssueIPLimitOn)
+	if err != nil {
+		return Limits{}, err
+	}
+	l.UpstreamKeepAlive, err = envBool("UPSTREAM_KEEP_ALIVE", l.UpstreamKeepAlive)
+	if err != nil {
+		return Limits{}, err
+	}
+	l.CircuitBreakerEnabled, err = envBool("CIRCUIT_BREAKER_ENABLED", l.CircuitBreakerEnabled)
 	if err != nil {
 		return Limits{}, err
 	}

@@ -30,7 +30,20 @@ func (s *Store) DayUsage(ctx context.Context, keyID int64, day time.Time, mock b
 // A lost Redis key cannot grant extra attempts: serialized DB accounting
 // checks the policy again, independently of the cache and its reservations.
 func (s *Store) MarkDispatch(ctx context.Context, keyID int64, id string, attempt int, at time.Time, mock, free bool) error {
-	if attempt < 1 || attempt > 2 || (free && (!mock || attempt != 1)) {
+	return s.markDispatch(ctx, keyID, id, attempt, at, mock, free, false)
+}
+
+// MarkDispatchDirectFallback records a single attempt routed directly to the
+// fallback upstream when the primary circuit breaker is open. It re-verifies
+// under row lock that the key allows at least two attempts and has daily quota
+// remaining; subsequent attempt=2 transitions are denied because upstream_used
+// is already fallback/mock-fallback.
+func (s *Store) MarkDispatchDirectFallback(ctx context.Context, keyID int64, id string, at time.Time, mock bool) error {
+	return s.markDispatch(ctx, keyID, id, 1, at, mock, false, true)
+}
+
+func (s *Store) markDispatch(ctx context.Context, keyID int64, id string, attempt int, at time.Time, mock, free, directFallback bool) error {
+	if attempt < 1 || attempt > 2 || (free && (!mock || attempt != 1 || directFallback)) || (directFallback && attempt != 1) {
 		return ErrDispatchDenied
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -46,7 +59,7 @@ func (s *Store) MarkDispatch(ctx context.Context, keyID int64, id string, attemp
 	if err != nil {
 		return err
 	}
-	if attempt > maxAttempts || (free && (policy != "fallback_mock" || !limit.Valid)) {
+	if attempt > maxAttempts || (directFallback && maxAttempts < 2) || (free && (policy != "fallback_mock" || !limit.Valid)) {
 		return ErrDispatchDenied
 	}
 	if limit.Valid && !free {
@@ -61,7 +74,7 @@ func (s *Store) MarkDispatch(ctx context.Context, keyID int64, id string, attemp
 	}
 	upstream := "primary"
 	primary := upstream
-	if attempt == 2 {
+	if attempt == 2 || directFallback {
 		upstream = "fallback"
 	}
 	if mock {
