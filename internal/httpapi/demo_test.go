@@ -49,7 +49,7 @@ func TestLoopbackMockConsole(t *testing.T) {
 		request(h, "GET", "/", "", 404)
 		request(h, "POST", "/v1/demo/session", "", 404)
 	}
-	h := NewChat(s, cache, true, true, client, nil)
+	h := newChatWithPrefix(s, cache, true, true, client, nil, config.DefaultLimits(), "test:console:"+randomID(t))
 	request(h, "GET", "/", "", 200)
 	session := func(query string) string {
 		w := request(h, "POST", "/v1/demo/session"+query, "", 201)
@@ -84,7 +84,7 @@ func TestDemoSessions(t *testing.T) {
 	if err := s.Init(ctx, config.SeedHashes{Demo: hash(), EvalV1: hash(), EvalV2: hash()}); err != nil {
 		t.Fatal(err)
 	}
-	h := newDemo(s, cache, "test:"+randomID(t))
+	h := newDemo(s, cache, "test:"+randomID(t), config.DefaultLimits())
 	send := func(handler http.Handler, path, bearer, issue string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest("POST", path, strings.NewReader(`{"model":"mock-model","messages":[{"role":"user","content":"hello"}]}`))

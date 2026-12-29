@@ -118,7 +118,7 @@ func TestGateway(t *testing.T) {
 	if err := s.Init(ctx, seeds); err != nil {
 		t.Fatal(err)
 	}
-	h := New(s, cache)
+	h := newHandler(s, cache, &Metrics{}, config.DefaultLimits(), "test:gw:"+randomID(t), nil)
 	db := s.DB
 	t.Run("migration_and_seed_restart", func(t *testing.T) {
 		var count int
@@ -198,7 +198,12 @@ func TestGateway(t *testing.T) {
 			get(t, h, "/v1/requests?"+q, demo, 400)
 			get(t, h, "/v1/credits/ledger?"+q, demo, 400)
 		}
-		for _, q := range []string{"from=bad", "to=", "from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z"} {
+		for _, q := range []string{
+			"from=bad", "to=",
+			"from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z",
+			"from=2026-01-01T00:00:00Z&to=2026-01-01T00:00:00Z",
+			"from=2026-01-01T00:00:00Z&to=2026-04-01T00:00:00.001Z",
+		} {
 			get(t, h, "/v1/usage/summary?"+q, demo, 400)
 		}
 	})

@@ -17,25 +17,64 @@ import (
 	"tiny-llm-gateway/internal/store"
 )
 
+var errAuthBusy = errors.New("auth concurrency limit reached")
+
 type authenticator struct {
-	redis  *redis.Client
-	lookup func(context.Context, string) (store.Key, error)
-	group  singleflight.Group
+	redis   *redis.Client
+	lookup  func(context.Context, string) (store.Key, error)
+	group   singleflight.Group
+	gate    chan struct{}
+	missSem chan struct{}
 }
 
 const authPrefix = "tiny:auth:v3:"
 
+func newAuthenticator(cache *redis.Client, lookup func(context.Context, string) (store.Key, error), maxInflight, maxMiss int) authenticator {
+	if maxInflight <= 0 {
+		maxInflight = 32
+	}
+	if maxMiss <= 0 {
+		maxMiss = 8
+	}
+	return authenticator{
+		redis:   cache,
+		lookup:  lookup,
+		gate:    make(chan struct{}, maxInflight),
+		missSem: make(chan struct{}, maxMiss),
+	}
+}
+
 func (a *authenticator) authenticate(ctx context.Context, h http.Header) (store.Key, error) {
+	// Cheap pre-auth concurrency guard before parsing/touching Redis or PostgreSQL.
+	if a.gate != nil {
+		select {
+		case a.gate <- struct{}{}:
+			defer func() { <-a.gate }()
+		default:
+			return store.Key{}, errAuthBusy
+		}
+	}
 	scheme, token, ok := strings.Cut(h.Get("Authorization"), " ")
 	if len(h.Values("Authorization")) != 1 || !ok || !strings.EqualFold(scheme, "Bearer") ||
 		token == "" || len(token) > 1024 || strings.ContainsAny(token, " \t\r\n") {
 		return store.Key{}, sql.ErrNoRows
 	}
 	digest := config.KeyHash(token)
-	// Coalesce both the cache read and the database miss. A waiting client can still leave early.
+	// Coalesce both cache reads and database misses under an independent 2s
+	// context so the first waiter cancelling never aborts other waiters.
 	result := a.group.DoChan(digest, func() (any, error) {
+		if a.missSem != nil {
+			select {
+			case a.missSem <- struct{}{}:
+				defer func() { <-a.missSem }()
+			default:
+				return nil, errAuthBusy
+			}
+		}
+		lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
 		name := authPrefix + digest
-		data, err := a.redis.Get(ctx, name).Bytes()
+		data, err := a.redis.Get(lookupCtx, name).Bytes()
 		if err == nil {
 			var key store.Key
 			if json.Unmarshal(data, &key) == nil && key.ID > 0 && key.RPMLimit > 0 &&
@@ -51,7 +90,7 @@ func (a *authenticator) authenticate(ctx context.Context, h http.Header) (store.
 		} else if !errors.Is(err, redis.Nil) {
 			return nil, err
 		}
-		key, err := a.lookup(ctx, digest)
+		key, err := a.lookup(lookupCtx, digest)
 		if err != nil {
 			return nil, err
 		}
@@ -66,7 +105,7 @@ func (a *authenticator) authenticate(ctx context.Context, h http.Header) (store.
 				return nil, sql.ErrNoRows
 			}
 		}
-		if err := a.redis.Set(ctx, name, data, ttl).Err(); err != nil {
+		if err := a.redis.Set(lookupCtx, name, data, ttl).Err(); err != nil {
 			return nil, err
 		}
 		return key, nil

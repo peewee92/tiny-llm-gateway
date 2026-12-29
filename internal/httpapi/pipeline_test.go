@@ -61,7 +61,7 @@ func fixture(t *testing.T, rpm, limit, balance int, mock bool) *harness {
 	})
 	m := &Metrics{}
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Prefix: prefix, Redis: cache, Store: s}, filter: moderation.New(""), mock: mock, metrics: m}
-	f := &harness{ctx: ctx, p: p, h: newHandler(s, cache, m, p.serve), token: token, key: key}
+	f := &harness{ctx: ctx, p: p, h: newHandler(s, cache, m, config.DefaultLimits(), prefix, p.serve), token: token, key: key}
 	p.send = func(context.Context, dispatch) store.Outcome { f.calls.Add(1); return success() }
 	return f
 }

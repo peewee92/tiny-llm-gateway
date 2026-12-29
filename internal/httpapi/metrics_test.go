@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"tiny-llm-gateway/internal/config"
 	"tiny-llm-gateway/internal/store"
 )
 
@@ -44,7 +45,7 @@ func TestMetricsReconciliationCounters(t *testing.T) {
 	f := fixture(t, 100, 10, 100, true)
 	m := &Metrics{}
 	f.p.metrics = m
-	f.h = newHandler(f.p.store, f.p.guard.Redis, m, f.p.serve)
+	f.h = newHandler(f.p.store, f.p.guard.Redis, m, config.DefaultLimits(), f.p.guard.Prefix, f.p.serve)
 
 	// 1 success (dispatched=1, settled=1)
 	f.expect(t, sample, "ok-1", 200, "choices")
@@ -105,7 +106,7 @@ func TestMetricsCompleteFailureExpectation(t *testing.T) {
 	f := fixture(t, 100, 10, 100, true)
 	m := &Metrics{}
 	f.p.metrics = m
-	f.h = newHandler(f.p.store, f.p.guard.Redis, m, f.p.serve)
+	f.h = newHandler(f.p.store, f.p.guard.Redis, m, config.DefaultLimits(), f.p.guard.Prefix, f.p.serve)
 
 	// Force Complete to fail with a valid 200 but missing usage -> refund was expected (not settle).
 	execSQL(t, f.ctx, f.p.store.DB, `CREATE OR REPLACE FUNCTION fail_complete() RETURNS trigger AS $$

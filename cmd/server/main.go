@@ -52,6 +52,10 @@ func run(ctx context.Context, port string) error {
 	if err != nil {
 		return err
 	}
+	limits, err := config.LoadLimits()
+	if err != nil {
+		return err
+	}
 	pg, err := pgx.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
 		return errors.New("invalid DATABASE_URL")
@@ -107,9 +111,9 @@ func run(ctx context.Context, port string) error {
 	var handler http.Handler
 	if remote != nil {
 		localConsole := bind == "127.0.0.1" && os.Getenv("MOCK_LOCAL_CONSOLE") == "1"
-		handler = httpapi.NewChat(s, cache, mock, localConsole, remote, fallback)
+		handler = httpapi.NewChatWithLimits(s, cache, mock, localConsole, remote, fallback, limits)
 	} else {
-		handler = httpapi.NewDemo(s, cache)
+		handler = httpapi.NewDemoWithLimits(s, cache, limits)
 	}
 	if obs, ok := handler.(httpapi.ObservedHandler); ok {
 		interval, enabled, err := httpapi.ParseMetricsInterval(os.Getenv("METRICS_SUMMARY_INTERVAL"))

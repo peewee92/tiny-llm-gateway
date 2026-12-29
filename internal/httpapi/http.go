@@ -9,10 +9,13 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"tiny-llm-gateway/internal/config"
 	"tiny-llm-gateway/internal/moderation"
 	"tiny-llm-gateway/internal/ratelimit"
 	"tiny-llm-gateway/internal/store"
@@ -20,23 +23,43 @@ import (
 )
 
 type api struct {
-	store   *store.Store
-	auth    authenticator
-	metrics *Metrics
+	store      *store.Store
+	auth       authenticator
+	guard      *ratelimit.Guard
+	limits     config.Limits
+	metrics    *Metrics
+	now        func() time.Time
+	randRead   func([]byte) (int, error)
+	readMu     sync.Mutex
+	readActive int
+	sumActive  int
 }
 
 var traceID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 func New(s *store.Store, cache *redis.Client) http.Handler {
-	return newHandler(s, cache, &Metrics{}, nil)
+	return NewWithLimits(s, cache, config.DefaultLimits())
+}
+
+func NewWithLimits(s *store.Store, cache *redis.Client, limits config.Limits) http.Handler {
+	return newHandler(s, cache, &Metrics{}, limits, "tiny:quota:v1", nil)
 }
 
 // NewChat wires an operator-configured upstream. Mock and real accounting
 // remain disjoint, and secrets are owned by the upstream clients.
 func NewChat(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client) http.Handler {
+	return NewChatWithLimits(s, cache, mock, localConsole, primary, fallback, config.DefaultLimits())
+}
+
+func NewChatWithLimits(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client, limits config.Limits) http.Handler {
+	return newChatWithPrefix(s, cache, mock, localConsole, primary, fallback, limits, "tiny:quota:v1")
+}
+
+func newChatWithPrefix(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client, limits config.Limits, prefix string) http.Handler {
 	m := &Metrics{}
-	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: "tiny:quota:v1"},
-		filter: moderation.FromEnv(), mock: mock, primary: remoteAttempt(primary), fallback: remoteAttempt(fallback), metrics: m}
+	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
+		filter: moderation.FromEnv(), mock: mock, primary: remoteAttempt(primary), fallback: remoteAttempt(fallback),
+		metrics: m, limits: limits}
 	if mock && localConsole {
 		send := p.primary
 		p.primary = func(ctx context.Context, d dispatch, emit func([]byte) error) (store.Outcome, error) {
@@ -45,9 +68,9 @@ func NewChat(s *store.Store, cache *redis.Client, mock, localConsole bool, prima
 			}
 			return send(ctx, d, emit)
 		}
-		return newHandler(s, cache, m, p.serve, p.demoRoutes)
+		return newHandler(s, cache, m, limits, prefix, p.serve, p.demoRoutes)
 	}
-	return newHandler(s, cache, m, p.serve)
+	return newHandler(s, cache, m, limits, prefix, p.serve)
 }
 
 func remoteAttempt(client *upstream.Client) attempt {
@@ -72,12 +95,72 @@ func remoteAttempt(client *upstream.Client) attempt {
 	}
 }
 
+func normalizeLimits(limits config.Limits) config.Limits {
+	d := config.DefaultLimits()
+	if limits.DemoIssueGlobalRPM <= 0 {
+		limits.DemoIssueGlobalRPM = d.DemoIssueGlobalRPM
+	}
+	if limits.DemoIssueIPRPM <= 0 {
+		limits.DemoIssueIPRPM = d.DemoIssueIPRPM
+	}
+	if limits.GlobalChatRPM <= 0 {
+		limits.GlobalChatRPM = d.GlobalChatRPM
+	}
+	if limits.GlobalReadRPM <= 0 {
+		limits.GlobalReadRPM = d.GlobalReadRPM
+	}
+	if limits.KeyReadRPM <= 0 {
+		limits.KeyReadRPM = d.KeyReadRPM
+	}
+	if limits.GlobalSummaryRPM <= 0 {
+		limits.GlobalSummaryRPM = d.GlobalSummaryRPM
+	}
+	if limits.KeySummaryRPM <= 0 {
+		limits.KeySummaryRPM = d.KeySummaryRPM
+	}
+	if limits.AuthMaxInflight <= 0 {
+		limits.AuthMaxInflight = d.AuthMaxInflight
+	}
+	if limits.AuthMaxMissInflight <= 0 {
+		limits.AuthMaxMissInflight = d.AuthMaxMissInflight
+	}
+	if limits.ReadMaxInflight <= 0 {
+		limits.ReadMaxInflight = d.ReadMaxInflight
+	}
+	if limits.SummaryMaxInflight <= 0 || limits.SummaryMaxInflight > limits.ReadMaxInflight {
+		limits.SummaryMaxInflight = min(d.SummaryMaxInflight, limits.ReadMaxInflight)
+	}
+	return limits
+}
+
 // The chat route is installed only when an upstream has been supplied.
-func newHandler(s *store.Store, cache *redis.Client, metrics *Metrics, chat protectedHandler, extra ...func(*http.ServeMux)) http.Handler {
+func newHandler(s *store.Store, cache *redis.Client, metrics *Metrics, limits config.Limits, prefix string, chat protectedHandler, extra ...func(*http.ServeMux)) http.Handler {
 	if metrics == nil {
 		metrics = &Metrics{}
 	}
-	a := &api{store: s, auth: authenticator{redis: cache, lookup: s.LookupKey}, metrics: metrics}
+	if prefix == "" {
+		prefix = "tiny:quota:v1"
+	}
+	limits = normalizeLimits(limits)
+	a := &api{
+		store:    s,
+		auth:     newAuthenticator(cache, s.LookupKey, limits.AuthMaxInflight, limits.AuthMaxMissInflight),
+		guard:    &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
+		limits:   limits,
+		metrics:  metrics,
+		now:      time.Now,
+		randRead: rand.Read,
+	}
+	return newHandlerWithAPI(a, chat, extra...)
+}
+
+func newHandlerWithAPI(a *api, chat protectedHandler, extra ...func(*http.ServeMux)) http.Handler {
+	if a.now == nil {
+		a.now = time.Now
+	}
+	if a.randRead == nil {
+		a.randRead = rand.Read
+	}
 	mux := http.NewServeMux()
 	get := func(path string, handle http.HandlerFunc) {
 		mux.HandleFunc("GET "+path, handle)
@@ -88,9 +171,10 @@ func newHandler(s *store.Store, cache *redis.Client, metrics *Metrics, chat prot
 	}
 	get("/healthz", healthy)
 	get("/readyz", a.ready)
-	get("/v1/requests", a.authorized(listHandler(s.Requests)))
-	get("/v1/credits/ledger", a.authorized(listHandler(s.Ledger)))
-	get("/v1/usage/summary", a.authorized(a.summary))
+	get("/v1/requests", a.authorized(a.readGuarded(false, listHandlerFor(a, a.store.Requests))))
+	get("/v1/credits/ledger", a.authorized(a.readGuarded(false, listHandlerFor(a, a.store.Ledger))))
+	get("/v1/credits/balance", a.authorized(a.readGuarded(false, a.balance)))
+	get("/v1/usage/summary", a.authorized(a.readGuarded(true, a.summary)))
 	if chat != nil {
 		mux.HandleFunc("POST /v1/chat/completions", a.authorized(chat))
 	}
@@ -101,12 +185,13 @@ func newHandler(s *store.Store, cache *redis.Client, metrics *Metrics, chat prot
 		failure(w, 404, "not_found", "接口不存在。")
 	})
 	return ObservedHandler{
-		Metrics: metrics,
+		Metrics: a.metrics,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			id := r.Header.Get("X-Request-Id")
 			if !traceID.MatchString(id) {
 				var buf [16]byte
-				if _, err := rand.Read(buf[:]); err != nil {
+				if _, err := a.randRead(buf[:]); err != nil {
+					a.metrics.recordRequestIDFailure()
 					unavailable(w)
 					return
 				}
@@ -116,6 +201,63 @@ func newHandler(s *store.Store, cache *redis.Client, metrics *Metrics, chat prot
 			w.Header().Set("Cache-Control", "no-store")
 			mux.ServeHTTP(w, r)
 		}),
+	}
+}
+
+func (a *api) acquireReadSlot(summary bool) bool {
+	a.readMu.Lock()
+	defer a.readMu.Unlock()
+	if a.readActive >= a.limits.ReadMaxInflight {
+		return false
+	}
+	if summary && a.sumActive >= a.limits.SummaryMaxInflight {
+		return false
+	}
+	a.readActive++
+	if summary {
+		a.sumActive++
+	}
+	return true
+}
+
+func (a *api) releaseReadSlot(summary bool) {
+	a.readMu.Lock()
+	a.readActive--
+	if summary {
+		a.sumActive--
+	}
+	a.readMu.Unlock()
+}
+
+func (a *api) readGuarded(isSummary bool, next protectedHandler) protectedHandler {
+	return func(w http.ResponseWriter, r *http.Request, key store.Key) {
+		if !a.acquireReadSlot(isSummary) {
+			a.metrics.recordReadRejected("concurrency")
+			w.Header().Set("Retry-After", "1")
+			failureDetails(w, 429, "rate_limited", "查询请求过于繁忙，请稍后重试。", map[string]string{"reason": "concurrency"})
+			return
+		}
+		defer a.releaseReadSlot(isSummary)
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		reason, retryAfter, err := a.guard.AllowRead(
+			ctx, key.ID, isSummary,
+			a.limits.GlobalReadRPM, a.limits.KeyReadRPM,
+			a.limits.GlobalSummaryRPM, a.limits.KeySummaryRPM,
+			a.now(),
+		)
+		cancel()
+		if err != nil {
+			a.metrics.recordReadRejected("unavailable")
+			unavailable(w)
+			return
+		}
+		if reason != "" {
+			a.metrics.recordReadRejected(reason)
+			w.Header().Set("Retry-After", strconv.FormatInt(retryAfter, 10))
+			failureDetails(w, 429, "rate_limited", "查询请求过于频繁，请稍后重试。", map[string]string{"reason": reason})
+			return
+		}
+		next(w, r, key)
 	}
 }
 
@@ -163,6 +305,12 @@ func (a *api) authorized(next protectedHandler) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		key, err := a.auth.authenticate(ctx, r.Header)
+		if errors.Is(err, errAuthBusy) {
+			a.metrics.recordAuthRejected(http.StatusTooManyRequests)
+			w.Header().Set("Retry-After", "1")
+			failureDetails(w, 429, "rate_limited", "鉴权服务繁忙，请稍后重试。", map[string]string{"reason": "concurrency"})
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			a.metrics.recordAuthRejected(http.StatusUnauthorized)
 			w.Header().Set("WWW-Authenticate", "Bearer")

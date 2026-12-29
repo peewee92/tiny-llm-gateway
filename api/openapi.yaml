@@ -41,7 +41,8 @@ paths:
       description: |
         内置模拟模式提供；使用独立回环模拟上游时，可显式启用本地调试台。真实模式不提供。
         凭证有效期 30 分钟，正文不缓存。
-        计划（Slice 5B）：增加单来源地址分钟限流（details.reason=ip）；代理链未核实时仅启用全站总闸。
+        已启用（Slice 5B）：全站（默认 20/分钟）与单来源地址（默认 3/分钟，details.reason=ip）在同一 Redis 脚本中先判后写；
+        仅信任经配置的直连代理及预期转发链，未配置时忽略转发头；若云端代理链未核实可关闭来源限流仅保留总闸。
         计划（Slice 5C）：在仅回环开放的本地模拟调试台增加可选 purpose=joblens，
         服务端固定 max_attempts=1、配额耗尽拒绝，不允许混用 scenario=quota 或故障注入。
       security: []
@@ -156,6 +157,7 @@ paths:
           description: 最后一页的 next_cursor 为 null。
           headers:
             X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
           content:
             application/json:
               schema:
@@ -168,6 +170,31 @@ paths:
                   next_cursor: { type: string, nullable: true }
         '400': { $ref: '#/components/responses/BadQuery' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/credits/balance:
+    get:
+      operationId: getCreditBalance
+      summary: 查询当前虚拟密钥实时可用积分余额
+      description: 轻量主键读取，不扫描历史请求或流水；与查询接口共享读并发与读限流预算。
+      x-slice: 5B
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: 当前实时可用余额
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [credit_balance]
+                properties:
+                  credit_balance: { type: integer, format: int64, minimum: 0 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/credits/ledger:
     get:
@@ -184,6 +211,7 @@ paths:
           description: 最后一页的 next_cursor 为 null。
           headers:
             X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
           content:
             application/json:
               schema:
@@ -196,6 +224,7 @@ paths:
                   next_cursor: { type: string, nullable: true }
         '400': { $ref: '#/components/responses/BadQuery' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/usage/summary:
     get:
@@ -207,9 +236,8 @@ paths:
         请求数、转发次数、延迟和切换次数包括模拟请求。尝试两次计为一次切换。
         错误为 4xx/5xx（包括拦截，不含单列的 499）。词元总量只统计用量已知的真实调用。
         未知用量只统计已转发且未获得用量的请求。没有记录时平均延迟和 P95 均为 null。
-        升级说明（当前行为 vs 计划 Slice 5B）：当前无参查询统计全部历史，单边时间参数不设 30/90 天限制；
-        计划自 Slice 5B 起改为无参默认最近 30 天、单次最大 90 天（仅传 to 回溯 30 天，仅传 from 截至当前；
-        恰好 90 天允许，空区间、起止倒置或超过 90 天返回 400，不静默截断）。
+        升级说明（自 Slice 5B 起已生效）：无参查询从全历史改为默认最近 30 天、单次最大 90 天
+        （仅传 to 回溯 30 天，仅传 from 截至当前；恰好 90 天允许，空区间、起止倒置或超过 90 天返回 400，不静默截断）。
         计划（Slice 5E）：熔断直备（attempts=1、upstream_used=fallback）单独计数，不计入 failover_count 的两次尝试口径。
       x-slice: 1
       parameters:
@@ -225,11 +253,13 @@ paths:
           description: 当前密钥的汇总
           headers:
             X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            X-Credits-Remaining: { $ref: '#/components/headers/X-Credits-Remaining' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/UsageSummary' }
         '400': { $ref: '#/components/responses/BadQuery' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
 components:
   securitySchemes:

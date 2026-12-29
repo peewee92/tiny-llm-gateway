@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"tiny-llm-gateway/internal/config"
 	"tiny-llm-gateway/internal/moderation"
 	"tiny-llm-gateway/internal/ratelimit"
 	"tiny-llm-gateway/internal/store"
@@ -35,16 +36,18 @@ type pipeline struct {
 	primary, fallback attempt
 	send              func(context.Context, dispatch) store.Outcome
 	metrics           *Metrics
+	limits            config.Limits
 }
 
 type attempt func(context.Context, dispatch, func([]byte) error) (store.Outcome, error)
 
 type result struct {
 	store.Outcome
-	reason     string
-	replay     bool
-	streamed   bool
-	dispatched bool
+	reason      string
+	replay      bool
+	streamed    bool
+	dispatched  bool
+	skipBalance bool
 }
 
 func failed(status int, code string) result {
@@ -84,10 +87,12 @@ func (p *pipeline) serve(w http.ResponseWriter, r *http.Request, key store.Key) 
 	if r.Context().Err() != nil || out.Status == 499 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	defer cancel()
-	if b, err := p.store.Balance(ctx, key.ID); err == nil {
-		h.Set("X-Credits-Remaining", strconv.FormatInt(b, 10))
+	if !out.skipBalance {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if b, err := p.store.Balance(ctx, key.ID); err == nil {
+			h.Set("X-Credits-Remaining", strconv.FormatInt(b, 10))
+		}
 	}
 	if out.replay {
 		h.Set("X-Idempotency-Replayed", "true")
@@ -163,17 +168,22 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if key.ExpiresAt != nil {
-		ok, err := p.guard.AllowGlobal(ctx, "chat", 200)
-		if err != nil {
-			return unavailableResult()
-		}
-		if !ok {
-			h.Set("Retry-After", "60")
-			out := failed(429, "rate_limited")
-			out.reason = "global"
-			return out
-		}
+	globalChatRPM := p.limits.GlobalChatRPM
+	if globalChatRPM <= 0 {
+		globalChatRPM = config.DefaultLimits().GlobalChatRPM
+	}
+	ok, retryAfter, err := p.guard.AllowGlobalAt(ctx, "chat", globalChatRPM, time.Now())
+	if err != nil {
+		out := unavailableResult()
+		out.skipBalance = true
+		return out
+	}
+	if !ok {
+		h.Set("Retry-After", strconv.FormatInt(retryAfter, 10))
+		out := failed(429, "rate_limited")
+		out.reason = "global"
+		out.skipBalance = true
+		return out
 	}
 	ticket, err := p.guard.Reserve(ctx, key, row.ID, 1, p.mock, time.Now())
 	if err != nil {

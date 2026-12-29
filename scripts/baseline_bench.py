@@ -25,9 +25,15 @@ from urllib.parse import urlparse
 METRIC_FIELDS = [
     "dispatch_mock_primary",
     "skipped_dispatch_total",
+    "reject_global",
+    "reject_ip",
+    "reject_rpm",
+    "reject_concurrency",
+    "read_reject_global",
+    "read_reject_rpm",
+    "read_reject_concurrency",
     "reject_cancelled",
     "reject_service_unavailable",
-    "reject_rpm",
     "settle_ok_total",
     "refund_ok_total",
     "settle_failed_total",
@@ -35,7 +41,6 @@ METRIC_FIELDS = [
     "complete_unknown_total",
     "cancel_complete_count",
     "cancel_complete_sum_us",
-    "cancel_complete_max_us",
     "cancel_complete_no_start",
     "cancel_complete_unknown",
     "cancel_complete_le_1ms",
@@ -45,6 +50,11 @@ METRIC_FIELDS = [
     "cancel_complete_gt_100ms",
     "db_wait_count_total",
     "db_wait_ms_total",
+]
+
+# Cumulative process peaks must NEVER be subtracted to infer an interval max (GAP-03).
+PROCESS_PEAK_FIELDS = [
+    "cancel_complete_max_us",
 ]
 
 
@@ -81,7 +91,7 @@ def parse_metrics_lines(lines):
 
 
 def compute_metrics_delta(m_start, m_end, fields=METRIC_FIELDS):
-    """Return None for any missing metric; never fabricate 0."""
+    """Return None for missing metrics or counter resets; never fabricate 0 or negatives."""
     out = {}
     for field in fields:
         if (
@@ -90,11 +100,52 @@ def compute_metrics_delta(m_start, m_end, fields=METRIC_FIELDS):
             and field in m_start
             and field in m_end
             and isinstance(m_start[field], (int, float))
+            and not isinstance(m_start[field], bool)
             and isinstance(m_end[field], (int, float))
+            and not isinstance(m_end[field], bool)
         ):
-            out[field] = m_end[field] - m_start[field]
+            diff = m_end[field] - m_start[field]
+            out[field] = diff if diff >= 0 else None
         else:
             out[field] = None
+    return out
+
+
+def extract_process_peaks(m_start, m_end, peak_fields=PROCESS_PEAK_FIELDS):
+    """Report cumulative process peaks without subtracting them (GAP-03)."""
+    def num(obj, field):
+        if isinstance(obj, dict) and field in obj:
+            val = obj[field]
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return val
+        return None
+
+    cnt_start = num(m_start, "cancel_complete_count")
+    cnt_end = num(m_end, "cancel_complete_count")
+    zero_samples = (
+        cnt_start is not None and cnt_end is not None and cnt_end == cnt_start
+    )
+    out = {}
+    for field in peak_fields:
+        s = num(m_start, field)
+        e = num(m_end, field)
+        if s is None or e is None:
+            status = "missing"
+        elif e < s:
+            status = "restarted"
+        elif zero_samples:
+            status = "zero_samples"
+        elif e == s:
+            status = "unchanged"
+        else:
+            status = "increased"
+        out[field] = {
+            "start_process_peak": s,
+            "end_process_peak": e,
+            "interval_max": "N/A",
+            "status": status,
+            "note": "process-lifetime cumulative peak; cannot derive interval max by subtraction",
+        }
     return out
 
 
@@ -186,7 +237,7 @@ def wait_ready(port):
     raise RuntimeError("gateway did not become ready")
 
 
-def stop_gateway(proc, reader):
+def stop_gateway(proc, reader, join_timeout=5.0):
     if proc is None:
         return
     if proc.poll() is None:
@@ -197,7 +248,7 @@ def stop_gateway(proc, reader):
             proc.kill()
             proc.wait(timeout=5)
     if reader is not None:
-        reader.join(timeout=5)
+        reader.join(timeout=join_timeout)
         if reader.is_alive():
             raise RuntimeError("gateway log reader thread did not exit")
 
@@ -405,6 +456,9 @@ def run_single_cancel_probes(port, hot_token, pg_cmd, db, env, count=5, poll_int
     return {
         "mode": "single_in_flight_db_visibility_probe",
         "note": "external DB visibility latency from socket close to visible 499+refund; not exact server-side Complete duration",
+        "unit": "ms",
+        "percentile_algorithm": "nearest_rank",
+        "poll_overhead_note": "each poll executes psql externally; overhead is included in raw_latencies_ms and is not subtracted",
         "probes": count,
         "matched": len(latencies),
         "timed_out": timed_out,
@@ -412,6 +466,7 @@ def run_single_cancel_probes(port, hot_token, pg_cmd, db, env, count=5, poll_int
         "external_id_differs_from_internal": ext_differs,
         "poll_interval_ms": poll_interval_ms,
         "poll_queries_avg": round(sum(poll_counts) / len(poll_counts), 2) if poll_counts else None,
+        "raw_latencies_ms": [round(v, 2) for v in latencies],
         "p50_ms": percentile(latencies, 0.50),
         "p95_ms": percentile(latencies, 0.95),
         "max_ms": round(max(latencies), 2) if latencies else None,
@@ -429,13 +484,15 @@ def reset_disposable_db(pg_cmd, admin_db, bench_db, seed_rows, pg_env):
 
 
 def seed_disposable_db(pg_cmd, bench_db, seed_rows, pg_env):
+    # Place seeded rows inside the last 25 days so default 30-day windows (5B+)
+    # and all-history windows (5A-R) scan the exact same 100k dataset.
     sql = f"""
     UPDATE api_keys SET rpm_limit=100000, credit_balance=10000000
     WHERE name IN ('joblens-eval-v1', 'joblens-eval-v2');
     INSERT INTO request_logs (api_key_id, request_id, model, upstream_used, attempts, status_code,
         usage_status, prompt_tokens, completion_tokens, latency_ms, created_at)
     SELECT k.id, 'seed-' || g, 'mock-model', 'mock-primary', 1, 200,
-        'known', 24, 32, g % 150, '2026-01-01T00:00:00Z'::timestamptz + (g / 36) * interval '1 second'
+        'known', 24, 32, g % 150, (date_trunc('minute', now() AT TIME ZONE 'UTC') - interval '25 days')::timestamptz + (g / 36) * interval '1 second'
     FROM generate_series(1, {seed_rows}) AS series(g)
     CROSS JOIN (SELECT id FROM api_keys WHERE name='joblens-eval-v1') k;
     ANALYZE request_logs;
@@ -444,10 +501,21 @@ def seed_disposable_db(pg_cmd, bench_db, seed_rows, pg_env):
     return int(run_psql(pg_cmd, bench_db, "SELECT count(*) FROM request_logs;", env=pg_env))
 
 
+def http_json_body(port, method, path, token, timeout=10.0):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request(method, path, headers={"Authorization": "Bearer " + token})
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, json.loads(raw.decode("utf-8")) if raw else None
+    finally:
+        conn.close()
+
+
 def run_one_round(
     scenario, gateway, database_url, redis_url, pg_admin_db, pg_cmd, seed_rows,
     warmup_sec, duration_sec, concurrency, chat_delay_ms, stream_tail_delay_ms,
-    no_metrics, single_cancel_probes, poll_interval_ms, commit,
+    no_metrics, single_cancel_probes, poll_interval_ms, commit, extra_env=None,
 ):
     bench_db = f"bench_5ar_{int(time.time())}_{secrets.token_hex(4)}"
     pg_env = dict(os.environ)
@@ -498,6 +566,8 @@ def run_one_round(
                 "SEED_EVAL_V2_KEY": fresh_token,
                 "MOCK_UPSTREAM_BASE_URL": f"http://127.0.0.1:{mock_srv.server_port}/v1",
             })
+            if extra_env:
+                gw_env.update(extra_env)
 
             with tempfile.TemporaryDirectory(prefix="gw-bench-5ar-") as temp:
                 proc, reader = start_gw(gw_port, temp, gw_env)
@@ -508,6 +578,8 @@ def run_one_round(
                     proc, reader = start_gw(gw_port, temp, gw_env)
 
                     smoke = run_reconcile_smoke(gw_port, hot_token, counter, lock, pg_cmd, bench_db, pg_env)
+                    sum_st, sum_body = http_json_body(gw_port, "GET", "/v1/usage/summary", hot_token)
+                    summary_hot_total_requests = sum_body.get("total_requests") if sum_st == 200 and isinstance(sum_body, dict) else None
 
                     def worker_fn(idx, deadline, record):
                         lat = {"chat_hot": [], "chat_fresh": [], "requests": [], "ledger": [], "summary_hot": [], "summary_fresh": [], "cancel": []}
@@ -595,15 +667,20 @@ def run_one_round(
                         for k, vals in merged_lat.items() if vals
                     }
                     samples = sum(merged_codes.values())
+                    rejected_429 = merged_codes.get("429", 0)
                     return {
                         "commit": commit,
                         "scenario": scenario,
                         "no_metrics": no_metrics,
                         "concurrency": concurrency,
                         "seeded_rows": seeded_count,
+                        "summary_hot_total_requests": summary_hot_total_requests,
                         "warmup_sec": warmup_sec,
                         "duration_sec": duration_sec,
                         "samples": samples,
+                        "admitted_non_429": samples - rejected_429,
+                        "rejected_429": rejected_429,
+                        "rejection_rate": round(rejected_429 / samples, 4) if samples else 0.0,
                         "throughput_rps": round(samples / duration_sec, 2),
                         "status_codes": merged_codes,
                         "latency": latency_summary,
@@ -611,6 +688,7 @@ def run_one_round(
                         "mock_aborted": aborted_delta,
                         "pending_drained": drained,
                         "metrics_delta": compute_metrics_delta(m_start, m_end),
+                        "process_peaks": extract_process_peaks(m_start, m_end),
                         "ledger": ledger_diff(before_db, after_db),
                         "reconcile_smoke": smoke,
                         "cancel_visibility_probes": cancel_probes,
@@ -645,8 +723,19 @@ def main():
     parser.add_argument("--single-cancel-probes", type=int, default=5)
     parser.add_argument("--poll-interval-ms", type=float, default=5.0)
     parser.add_argument("--no-metrics", action="store_true", help="baseline mode: do not wait for or fabricate 5A metrics")
+    parser.add_argument("--limit-env", action="append", default=[], help="non-secret KEY=VALUE limit override for gateway process")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
+
+    allowed_limit_prefixes = ("GLOBAL_", "KEY_", "DEMO_ISSUE_", "AUTH_MAX_", "READ_MAX_", "SUMMARY_MAX_")
+    extra_env = {}
+    for item in args.limit_env:
+        if "=" not in item:
+            raise ValueError("--limit-env requires KEY=VALUE")
+        k, v = item.split("=", 1)
+        if not k.startswith(allowed_limit_prefixes):
+            raise ValueError(f"disallowed --limit-env key: {k}")
+        extra_env[k] = v
 
     pg_cmd = shlex.split(args.pg_cmd_str)
     specs = [("pure_chat", 12), ("mixed_read_write", 12), ("slow_summary_and_cancel", 10)]
@@ -677,6 +766,7 @@ def main():
                 args.warmup_sec, args.duration_sec, conc,
                 args.chat_delay_ms, args.stream_tail_delay_ms,
                 args.no_metrics, args.single_cancel_probes, args.poll_interval_ms, args.commit,
+                extra_env=extra_env,
             )
             res["round"] = r
             rounds.append(res)

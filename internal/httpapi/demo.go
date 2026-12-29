@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -17,14 +18,20 @@ import (
 )
 
 func NewDemo(s *store.Store, cache *redis.Client) http.Handler {
-	return newDemo(s, cache, "tiny:demo:v1")
+	return newDemo(s, cache, "tiny:demo:v1", config.DefaultLimits())
 }
 
-func newDemo(s *store.Store, cache *redis.Client, prefix string) http.Handler {
+func NewDemoWithLimits(s *store.Store, cache *redis.Client, limits config.Limits) http.Handler {
+	return newDemo(s, cache, "tiny:demo:v1", limits)
+}
+
+func newDemo(s *store.Store, cache *redis.Client, prefix string, limits config.Limits) http.Handler {
 	m := &Metrics{}
+	limits = normalizeLimits(limits)
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
-		filter: moderation.FromEnv(), mock: true, primary: demoAttempt, fallback: demoAttempt, metrics: m}
-	return newHandler(s, cache, m, p.serve, p.demoRoutes)
+		filter: moderation.FromEnv(), mock: true, primary: demoAttempt, fallback: demoAttempt,
+		metrics: m, limits: limits}
+	return newHandler(s, cache, m, limits, prefix, p.serve, p.demoRoutes)
 }
 
 func (p *pipeline) demoRoutes(mux *http.ServeMux) {
@@ -53,15 +60,27 @@ func (p *pipeline) createDemo(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
-	ok, err := p.guard.AllowGlobal(ctx, "issue", 20)
+	ipHash := ""
+	if p.limits.DemoIssueIPLimitOn {
+		ipHash = p.limits.ClientIPHash(r.RemoteAddr, r.Header.Values("X-Forwarded-For"))
+	}
+	reason, retryAfter, err := p.guard.AllowIssue(ctx, p.limits.DemoIssueGlobalRPM, p.limits.DemoIssueIPRPM, ipHash, time.Now())
 	if err != nil {
 		unavailable(w)
 		return
 	}
-	if !ok {
-		p.metrics.recordDemoIssueGlobal()
-		w.Header().Set("Retry-After", "60")
-		failureDetails(w, 429, "rate_limited", "演示站签发会话过多。", map[string]string{"reason": "global"})
+	if reason != "" {
+		if reason == "ip" {
+			p.metrics.recordDemoIssueIP()
+		} else {
+			p.metrics.recordDemoIssueGlobal()
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfter, 10))
+		msg := "演示站签发会话过多。"
+		if reason == "ip" {
+			msg = "当前来源签发会话过于频繁，请稍后再试。"
+		}
+		failureDetails(w, 429, "rate_limited", msg, map[string]string{"reason": reason})
 		return
 	}
 	var raw [32]byte

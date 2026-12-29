@@ -136,17 +136,21 @@ func testUsage(t *testing.T, h http.Handler, demo, other string) {
 		DegradedMockCount: 1, KnownPromptTokens: 40, KnownCompletionTokens: 14, UnknownUsageCount: 1,
 		AvgLatencyMS: &avg, P95LatencyMS: &p95,
 	}
-	if got := read(demo, ""); !reflect.DeepEqual(got, want) {
+	if got := read(demo, "?from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("wrong summary: %+v", got)
 	}
 	window := read(demo, "?from=2026-01-01T00:00:00.123456Z&to=2026-01-01T00:00:01.123456Z")
 	if window.TotalRequests != 4 || window.DegradedMockCount != 0 || window.P95LatencyMS == nil || *window.P95LatencyMS != 38.5 {
 		t.Fatal("time range or percentile", window)
 	}
-	if got := read(demo, "?from=2027-01-01T00:00:00Z"); got != (store.UsageSummary{KeyName: want.KeyName, CreditBalance: 71}) {
+	if got := read(demo, "?from=2027-01-01T00:00:00Z&to=2027-01-02T00:00:00Z"); got != (store.UsageSummary{KeyName: want.KeyName, CreditBalance: 71}) {
 		t.Fatal("empty summary", got)
 	}
-	if got := read(other, ""); got.TotalRequests != 1 || got.KnownPromptTokens != 500 || got.CreditBalance != 10000 {
+	// Default 30-day window excludes 2026-01-01 rows while keeping live balance intact.
+	if got := read(demo, ""); got != (store.UsageSummary{KeyName: want.KeyName, CreditBalance: 71}) {
+		t.Fatal("default 30d window must keep live balance and exclude older rows", got)
+	}
+	if got := read(other, "?from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z"); got.TotalRequests != 1 || got.KnownPromptTokens != 500 || got.CreditBalance != 10000 {
 		t.Fatal("cross-key totals", got)
 	}
 }

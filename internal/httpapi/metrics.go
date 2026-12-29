@@ -28,9 +28,15 @@ type Metrics struct {
 	chatInflight atomic.Int64
 
 	demoIssueGlobal              atomic.Int64
+	demoIssueIP                  atomic.Int64
 	rejectGlobal                 atomic.Int64
+	rejectIP                     atomic.Int64
 	rejectRPM                    atomic.Int64
 	rejectDailyQuota             atomic.Int64
+	rejectConcurrency            atomic.Int64
+	readRejectGlobal             atomic.Int64
+	readRejectRPM                atomic.Int64
+	readRejectConcurrency        atomic.Int64
 	rejectContentBlocked         atomic.Int64
 	rejectInsufficientCredits    atomic.Int64
 	rejectIdempotencyInProgress  atomic.Int64
@@ -79,9 +85,15 @@ type MetricsSnapshot struct {
 	ChatInflight int64
 
 	DemoIssueGlobal              int64
+	DemoIssueIP                  int64
 	RejectGlobal                 int64
+	RejectIP                     int64
 	RejectRPM                    int64
 	RejectDailyQuota             int64
+	RejectConcurrency            int64
+	ReadRejectGlobal             int64
+	ReadRejectRPM                int64
+	ReadRejectConcurrency        int64
 	RejectContentBlocked         int64
 	RejectInsufficientCredits    int64
 	RejectIdempotencyInProgress  int64
@@ -142,6 +154,37 @@ func (m *Metrics) recordDemoIssueGlobal() {
 	m.demoIssueGlobal.Add(1)
 }
 
+func (m *Metrics) recordDemoIssueIP() {
+	if m == nil {
+		return
+	}
+	m.demoIssueIP.Add(1)
+}
+
+func (m *Metrics) recordRequestIDFailure() {
+	if m == nil {
+		return
+	}
+	m.skippedDispatch.Add(1)
+	m.rejectServiceUnavailable.Add(1)
+}
+
+func (m *Metrics) recordReadRejected(reason string) {
+	if m == nil {
+		return
+	}
+	switch reason {
+	case "global":
+		m.readRejectGlobal.Add(1)
+	case "rpm":
+		m.readRejectRPM.Add(1)
+	case "concurrency":
+		m.readRejectConcurrency.Add(1)
+	default:
+		m.rejectServiceUnavailable.Add(1)
+	}
+}
+
 func (m *Metrics) recordAuthRejected(status int) {
 	if m == nil {
 		return
@@ -150,6 +193,8 @@ func (m *Metrics) recordAuthRejected(status int) {
 	switch status {
 	case http.StatusUnauthorized:
 		m.rejectUnauthorized.Add(1)
+	case http.StatusTooManyRequests:
+		m.rejectConcurrency.Add(1)
 	case http.StatusServiceUnavailable:
 		m.rejectServiceUnavailable.Add(1)
 	default:
@@ -272,11 +317,17 @@ func (m *Metrics) recordChatResult(out result, ctxCancelled bool) {
 	case "global":
 		m.rejectGlobal.Add(1)
 		return
+	case "ip":
+		m.rejectIP.Add(1)
+		return
 	case "rpm":
 		m.rejectRPM.Add(1)
 		return
 	case "daily_quota":
 		m.rejectDailyQuota.Add(1)
+		return
+	case "concurrency":
+		m.rejectConcurrency.Add(1)
 		return
 	}
 	switch out.Code {
@@ -307,9 +358,15 @@ func (m *Metrics) Snapshot(db *sql.DB) MetricsSnapshot {
 	snap := MetricsSnapshot{
 		ChatInflight:                 m.chatInflight.Load(),
 		DemoIssueGlobal:              m.demoIssueGlobal.Load(),
+		DemoIssueIP:                  m.demoIssueIP.Load(),
 		RejectGlobal:                 m.rejectGlobal.Load(),
+		RejectIP:                     m.rejectIP.Load(),
 		RejectRPM:                    m.rejectRPM.Load(),
 		RejectDailyQuota:             m.rejectDailyQuota.Load(),
+		RejectConcurrency:            m.rejectConcurrency.Load(),
+		ReadRejectGlobal:             m.readRejectGlobal.Load(),
+		ReadRejectRPM:                m.readRejectRPM.Load(),
+		ReadRejectConcurrency:        m.readRejectConcurrency.Load(),
 		RejectContentBlocked:         m.rejectContentBlocked.Load(),
 		RejectInsufficientCredits:    m.rejectInsufficientCredits.Load(),
 		RejectIdempotencyInProgress:  m.rejectIdempotencyInProgress.Load(),
@@ -369,9 +426,15 @@ func (m *Metrics) LogSummary(db *sql.DB) {
 	slog.Info("gateway_metrics_summary",
 		"chat_inflight", s.ChatInflight,
 		"demo_issue_global", s.DemoIssueGlobal,
+		"demo_issue_ip", s.DemoIssueIP,
 		"reject_global", s.RejectGlobal,
+		"reject_ip", s.RejectIP,
 		"reject_rpm", s.RejectRPM,
 		"reject_daily_quota", s.RejectDailyQuota,
+		"reject_concurrency", s.RejectConcurrency,
+		"read_reject_global", s.ReadRejectGlobal,
+		"read_reject_rpm", s.ReadRejectRPM,
+		"read_reject_concurrency", s.ReadRejectConcurrency,
 		"reject_content_blocked", s.RejectContentBlocked,
 		"reject_insufficient_credits", s.RejectInsufficientCredits,
 		"reject_idempotency_in_progress", s.RejectIdempotencyInProgress,
