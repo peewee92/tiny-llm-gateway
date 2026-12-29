@@ -33,7 +33,7 @@ curl -fsS http://127.0.0.1:18080/readyz
 
 ## 操作演示
 
-**[观看完整网页实操（MP4）](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v2/tiny-llm-gateway-browser-walkthrough.mp4)**：克隆并启动网关 → 在调试台发送请求 → 在 JobLens 网页导入脱敏岗位并授权解析一次 → 对照岗位原文与返回证据 → 返回同一网关会话核对积分。全程只用本机模拟模型，不展示密钥。[按步骤复现](docs/joblens-integration.md)。
+**[观看已发布的完整网页实操（`demo-walkthrough-v2`，MP4）](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v2/tiny-llm-gateway-browser-walkthrough.mp4)**：克隆并启动网关 → 在调试台发送请求 → 在 JobLens 网页导入脱敏岗位并授权解析一次 → 对照岗位原文与返回证据 → 返回同一网关会话核对积分。全程只用本机模拟模型，不展示密钥。*注：该链接对应已发布的 `demo-walkthrough-v2` 录像；最新本地分支已补充 `purpose=joblens` 专用会话、批量 `/jobs` 网关开关、普通 `503` 批次停止与告警间距优化，新版演示录像将在发布前另行上传替换。*[按步骤复现](docs/joblens-integration.md)。
 
 | 操作 | 看哪里 |
 | --- | --- |
@@ -78,11 +78,13 @@ curl -fsS "$BASE/v1/credits/ledger" -H "Authorization: Bearer $KEY" |
 
 ```mermaid
 flowchart LR
-  C[JobLens / 调试台] --> G[网关]
-  G --> R[(Redis：鉴权缓存、分钟限流、日额度)]
-  G --> P[(PostgreSQL：密钥、积分、请求)]
-  G --> M[进程内模拟上游]
-  G --> U[私有模式的上游 HTTP]
+  C[JobLens 详情/列表批量 或 调试台] --> A[鉴权闸门 + Redis 缓存<br/>missSem 仅限 DB 回源]
+  A --> L[全站/来源/分钟限流 + 双级并发<br/>可选浅队列默认关]
+  L --> B[主备独立熔断<br/>默认关 / 单次零派发]
+  B --> R[(Redis：鉴权缓存、限流、日额度)]
+  B --> P[(PostgreSQL：api_keys / credit_ledger / request_logs)]
+  B --> M[进程内模拟上游]
+  B --> U[上游 HTTP/HTTPS<br/>默认 Keep-Alive]
 ```
 
 ## 接口与配置
@@ -90,29 +92,67 @@ flowchart LR
 | 接口 | 用途 |
 | --- | --- |
 | `GET /healthz` / `GET /readyz` | 存活 / PostgreSQL 和 Redis 就绪 |
-| `POST /v1/demo/session` | 内置模拟模式下签发 30 分钟会话；须带 `X-Demo-Session: 1`；`?scenario=quota` 建立零日额度会话 |
-| `POST /v1/chat/completions` | 对话，支持非流式幂等和流式响应 |
-| `GET /v1/requests` / `GET /v1/credits/ledger` | 当前密钥的请求和流水，使用游标分页 |
-| `GET /v1/usage/summary` | 延迟、调用、用量与余额汇总 |
+| `POST /v1/demo/session` | 模拟模式下签发 30 分钟临时会话；须带 `X-Demo-Session: 1`；`?scenario=quota` 建零额度演示会话；`?purpose=joblens` 仅限回环本地调试台（固定单次派发、耗尽拒绝） |
+| `POST /v1/chat/completions` | 对话，支持非流式幂等与流式响应；不设置 `http.Client.Timeout` 截断长流 |
+| `GET /v1/credits/balance` | 当前密钥实时可用积分余额（轻量主键读，不扫描历史） |
+| `GET /v1/requests` / `GET /v1/credits/ledger` | 当前密钥的请求和流水，游标分页，带 `X-Credits-Remaining` 响应头 |
+| `GET /v1/usage/summary` | UTC `[from, to)` 统计汇总：无参近 30 天、单次最大 90 天（超窗/倒置/空区间返回 `400`），实时余额不受窗口限制；`direct_fallback_count` 与 `failover_count` 分开计数 |
 
-聊天和查询需要虚拟密钥作为 Bearer 凭证，见 [OpenAPI](api/openapi.yaml)。
+聊天和查询需要虚拟密钥作为 Bearer 凭证，完整错误码与响应头见 [OpenAPI](api/openapi.yaml)。
 
-| 配置 | 用途 |
+| 配置 | 默认值 / 说明 |
 | --- | --- |
-| `PORT` | 监听端口 |
-| `DATABASE_URL`、`REDIS_URL` | PostgreSQL 和 Redis 连接串 |
-| `SEED_DEMO_KEY`、`SEED_EVAL_V1_KEY`、`SEED_EVAL_V2_KEY` | 初始化虚拟密钥，数据库只保存摘要 |
-| `UPSTREAM_MODE` | `mock`（默认）或私有 `real` |
+| `PORT` | 默认 `18080` |
+| `DATABASE_URL`、`REDIS_URL` | PostgreSQL 和 Redis 连接串（仅 3 张业务表，无迁移表） |
+| `SEED_DEMO_KEY`、`SEED_EVAL_V1_KEY`、`SEED_EVAL_V2_KEY` | 初始化虚拟密钥，数据库仅存 SHA-256 摘要 |
+| `UPSTREAM_MODE` | `mock`（默认）或私有 `real`；真实模式无演示路由且禁用模拟降级 |
 | `MOCK_UPSTREAM_BASE_URL`、`MOCK_FALLBACK_BASE_URL` | 宿主机联调用的回环 HTTP 地址；留空用内置模拟 |
-| `MOCK_LOCAL_CONSOLE` | 设为 `1`，为使用独立回环模拟上游的本地网关开启调试台和临时会话；真实模式不启用 |
-| `REAL_UPSTREAM_BASE_URL`、`REAL_UPSTREAM_API_KEY`、`REAL_FALLBACK_BASE_URL`、`REAL_FALLBACK_API_KEY` | 私有模式才使用；不配置到公开演示 |
+| `MOCK_LOCAL_CONSOLE` | 设为 `1`，在独立回环模拟模式下开启调试台和 `purpose=joblens` 临时会话；公网不接受 `purpose=joblens` |
+| `REAL_UPSTREAM_BASE_URL`、`REAL_UPSTREAM_API_KEY`、`REAL_FALLBACK_BASE_URL`、`REAL_FALLBACK_API_KEY` | 仅私有真实模式使用；禁止配置到公开演示 |
 | `BLOCKED_KEYWORDS` | 逗号分隔的测试词，不区分大小写 |
+| `DEMO_ISSUE_GLOBAL_RPM` / `DEMO_ISSUE_IP_RPM` / `DEMO_ISSUE_IP_LIMIT_ENABLED` | `20` / `3` / `true`；来源地址仅存哈希；云端代理链未核实时可设 `false` 仅保留全站总闸 |
+| `TRUSTED_PROXY_CIDRS` / `TRUSTED_PROXY_HOPS` | 默认空 / `0`；未配置时忽略一切转发头 |
+| `GLOBAL_CHAT_RPM` | 默认 `200`，覆盖临时及全部长期聊天密钥 |
+| `GLOBAL_READ_RPM` / `KEY_READ_RPM` / `GLOBAL_SUMMARY_RPM` / `KEY_SUMMARY_RPM` | `120` / `60` / `30` / `15` |
+| `AUTH_MAX_INFLIGHT` / `AUTH_MAX_MISS_INFLIGHT` | `32` / `8`；`missSem` 仅包围数据库回源，不阻塞热缓存命中 |
+| `READ_MAX_INFLIGHT` / `SUMMARY_MAX_INFLIGHT` | `4` / `2`（软并发限流，**与 12 条共享数据库连接池并非硬预留**，勿盲目调大至 `>= 12`） |
+| `CHAT_GLOBAL_MAX_INFLIGHT` / `CHAT_DEMO_KEY_MAX_INFLIGHT` / `CHAT_KEY_MAX_INFLIGHT` | `16` / `2` / `6` |
+| `CHAT_QUEUE_CAPACITY` / `CHAT_QUEUE_MAX_WAIT_MS` / `CHAT_QUEUE_ALLOWED_KEY_IDS` | `0`（**默认关闭**）/ `800` / 空；仅显式列入白名单的长期非流式密钥可排队 |
+| `UPSTREAM_KEEP_ALIVE` / `UPSTREAM_MAX_IDLE_CONNS` | `true`（**默认开启**）/ `16` |
+| `CIRCUIT_BREAKER_ENABLED` / `CIRCUIT_BREAKER_FAILURE_THRESHOLD` / `CIRCUIT_BREAKER_COOLDOWN_MS` | `false`（**默认关闭**）/ `5` / `15000`；单节点内存态 |
+
+### 错误码与重试语义
+
+| 状态码 / `details.reason` | 含义与账务语义 | 客户端建议 |
+| --- | --- | --- |
+| `400 content_blocked` | 命中关键词，记录日志、零派发、不扣分 | 修改内容，勿原样重发 |
+| `402 insufficient_credits` | 网关可用积分不足 5 分（与供应商账户余额不同），零派发 | 核对网关积分 |
+| `429 global` / `ip` / `rpm` / `daily_quota` | 全站、来源、分钟或 UTC 日额度上限；`global`/`ip` 不写拒绝行 | 参考 `Retry-After` 展示建议，**禁止自动重发** |
+| `429 concurrency` / `queue_full` / `queue_timeout` | 并发闸门满、浅队列满或等位超时，零日志、零预扣、零派发 | 稍后由人工重新发起 |
+| `503 circuit_open` | 熔断开启（单次主开或主备双开），零日志、零预扣、零派发 | 依据 `Retry-After` 稍后重新授权 |
+| `503 service_unavailable`（无 `circuit_open`） | 依赖故障或鉴权/落库异常；**不得仅凭 503 推断未派发** | 先查询原回执与流水，避免盲目重发 |
+
+## 本地模拟性能参考
+
+下表来自独立 5F 验收在 **提交 `56ec60c`**（本地回环 Docker PostgreSQL 16 + Redis 7、10 万行近 25 天种子数据、`warmup=1s / duration=4s`、3 轮交替共 21 轮）上采集的结果，不含公网或跨机房 RTT，不代表生产 SLA，也不直接代表后续提交的重新跑分。
+
+| 场景（并发） | 版本 / 开关 | 200 完成 / 429 拒绝（拒绝率） | 有效吞吐 (`200`/s) | `chat_fresh` 成功 p50 / p95 (ms) | `summary_hot` 成功 p50 / p95 (ms) | DB 等待（次/ms） |
+| --- | --- | --- | --- | --- | --- | --- |
+| `pure_chat` (12) | 基线 `d33079f` | `850–922 / 0 (0%)` | `212.50–230.50` | `48.71–54.45 / 73.64–82.03` | — | N/A |
+| `pure_chat` (12) | `56ec60c` 无限制 | `795–832 / 0 (0%)` | `198.75–208.00` | `46.98–58.30 / 73.17–92.18` | — | `0/0` |
+| `slow_summary_and_cancel` (10) | 基线 `d33079f` | `573–698 / 0 (0%)` | `143.25–174.50` | `85.55–95.19 / 138.84–160.64` | `47.21–57.06 / 65.14–130.84` | N/A |
+| `slow_summary_and_cancel` (10) | `56ec60c` 无限制 | `594–683 / 0 (0%)` | `148.50–170.75` | `83.47–93.48 / 127.77–138.80` | `52.18–56.58 / 70.29–103.62` | `1/0–6/13` |
+| `slow_summary_and_cancel` (10) | `56ec60c` 保护（`READ=4/SUM=2`） | `553–671 / 4806–5831 (89.55%–89.75%)` | `138.25–167.75` | `58.71–63.65 / 88.52–124.57` | `69.52–70.86 / 96.99–226.31` | `0/0` |
+
+- `89.55%–89.75%` 为特定压力测试中 2 路紧循环汇总工人被 `SUMMARY_MAX_INFLIGHT=2` 快速拒绝（p95 `2.32–3.15 ms`）的占比，**不代表普通访客失败率**；剥离快拒后，`summary_hot` 真实成功 p50 为 `69.52–70.86 ms`，不能与混入快拒的 `3.27 ms` 混淆。保护模式同时使新聊天 `chat_fresh` p95 下降并让 DB 等待归零。
+- 后续提交修复了热缓存误受 `AUTH_MAX_MISS_INFLIGHT` 限制的问题：在 10 个已预热不同密钥 + 2 个无效冷键并发（`AUTH_MAX_INFLIGHT=32, AUTH_MAX_MISS_INFLIGHT=1`）对照中，热键 `429` 误拒率从 `88.84%` 降至 `0.00%`（`3573 ok / 28432 429` → `5506 ok / 0 429`），冷无效键仍保持有界拒绝。
 
 ## 行为边界
 
-- 预扣 5 分，每千词元 1 分、向上取整，最多补扣到余额为零。取消或缺少用量全额退回预扣；取消记录为 499、用量为空，已派发的上游次数不返还。流开始输出后不会重试。
-- 公网模拟不把提示词发给外部模型，模拟词元不计入真实用量。临时会话初始 100 分、每分钟 5 次请求、每天 20 次模拟上游尝试（UTC），另有限制全站的签发和请求。到期不可访问，有宽限期且不清理处理中记录。
-- 关键词拦截不等于通用内容审核。不包含多租户后台、支付、注册或跨实例高可用。Redis 故障时拒绝请求。
+- 预扣 5 分，每千词元 1 分、向上取整，最多补扣到余额为零。取消或缺少用量全额退回预扣；取消记录为 `499`、用量两列为 `NULL`，已派发的上游次数不返还。流开始输出后不会重试。
+- 公网模拟不把提示词发给外部模型，模拟词元不计入真实用量。临时会话初始 100 分、每分钟 5 次请求、每天 20 次模拟上游尝试（UTC），另有限制全站及单来源的签发限额。
+- 关键词拦截不等于通用内容审核。不包含多租户后台、支付、注册或跨实例共享熔断。Redis 故障时拒绝请求。
+- `go.mod` 最低版本为 `go 1.22.0`，但当前本地仅在 `go1.26.12` 上完成编译与 `-race` 测试，**未宣称已在 Go 1.22 编译器二进制下实际编译运行**。当前最新本地提交尚未推送至远端仓库或重新部署。
 - [十万行实录](docs/explain.md)对比同一位置的游标分页与深偏移分页。结果受数据分布和缓存状态影响。
 
 ## 许可证

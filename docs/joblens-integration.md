@@ -78,5 +78,7 @@ python3 scripts/local.py --directory /path/to/fresh-demo-data \
 
 - 内置调试台和公网演示仅返回固定模拟文本，适合验证网关，不满足 JobLens 的结构化岗位解析。请使用上述本机联调流程复现，不要把私有岗位数据发给公网演示。
 - 对本地 Go 服务指定 `MOCK_UPSTREAM_BASE_URL` 可使用独立回环模拟服务，只在回环监听，不跟随重定向，不传下游凭证。可加 `MOCK_FALLBACK_BASE_URL` 验证首段前切换；两个评测密钥默认仅允许一次尝试。
-- 在独立回环模拟模式下，可以加 `MOCK_LOCAL_CONSOLE=1` 打开调试台。录屏把调试台生成的临时凭证仅在本机配置给 JobLens 后端，两边因此能核对同一笔积分。点击「积分流水」会同时刷新余额。临时会话只适合本地演示，不要把该网关代理到公网。
+- 在独立回环模拟模式下，可以加 `MOCK_LOCAL_CONSOLE=1` 打开调试台。使用 `http://127.0.0.1:18080/?purpose=joblens`（或控制台按钮「新建 JobLens 单次会话」）可创建服务端强制 `max_attempts=1`、`on_quota_exceeded=reject` 的专用临时会话，禁用主备切换、零配额降级与 `X-Mock-Scenario` 故障注入；公网内置模拟拒绝 `purpose=joblens`，真实模式无此路由。
+- JobLens 的**详情页（`/jobs/[id]`）与列表批量入口（`/jobs`）**在同时开启 `JOBLENS_LOCAL_PRODUCT=1` 和 `--local-requirement-gateway` 时都会走服务端本地网关预览与授权，不会向浏览器下发网关地址或密钥。
+- 批量调用遇到 `401 / 402 / 403 / 429`、`circuit_open` 或普通 `503` 时会立即中止后续岗位，绝不自动重试或默默切换备用。提示语严格区分可信回执 `X-Gateway-Attempts: 0`（确认未调用模型；其中 `503 circuit_open` 另保证未产生预扣，普通 `503` 提示退款以流水为准）、正数派发与缺失/不可信状态。
 - `python3 scripts/local.py` 会清理继承的模型环境变量；不要在命令前加一行环境变量就假设工作台已接通。`eval_real_jds.py` 另有上游地址校验，也不用于本流程。

@@ -31,3 +31,10 @@
 - 已部署提交 [4778a6e](https://github.com/peewee92/tiny-llm-gateway/commit/4778a6e874094dd2ef5c87978e9020907fd44bcc) 的 [GitHub CI](https://github.com/peewee92/tiny-llm-gateway/actions/runs/51402452586) 全绿。Render 蓝图自动同步和服务自动部署均关闭。
 - 健康与就绪检查均返回 200。公网 Chromium 测试覆盖桌面和窄屏、访客隔离、内容拦截、主备切换、限流、日额度降级、分页及取消退款。
 - 手动停止再恢复后，新进程通过就绪检查，同一会话仍有 99 分，流水仍为预扣 5 分和结算返还 4 分，请求记录仍为一条。恢复后重复通过公网浏览器测试。所有请求使用模拟上游。
+
+## 新开关默认值与回滚注意事项
+
+- **保持默认关闭**：`CHAT_QUEUE_CAPACITY=0`（浅队列关闭，仅在确认短耗时且列入 `CHAT_QUEUE_ALLOWED_KEY_IDS` 的长期非流式密钥上按需启用）与 `CIRCUIT_BREAKER_ENABLED=false`（单进程内存态熔断，开启前先观察压测指标）。
+- **保持默认开启**：`UPSTREAM_KEEP_ALIVE=true`（`UPSTREAM_MAX_IDLE_CONNS=16`），进程退出时自动调用 `CloseIdleConnections()`。
+- **代理与读并发**：云端未核实代理转发链前设置 `DEMO_ISSUE_IP_LIMIT_ENABLED=false`（保留 `DEMO_ISSUE_GLOBAL_RPM=20`）；`READ_MAX_INFLIGHT=4` / `SUMMARY_MAX_INFLIGHT=2` 属于应用层软限制，与 12 条共享数据库连接池并非硬预留，勿盲目调大至 `>= 12`。
+- **回滚原则**：先关闭可选新开关（`CHAT_QUEUE_CAPACITY=0`、`CIRCUIT_BREAKER_ENABLED=false`），再按先停旧再启新切回上一已验证提交；**不执行会覆盖真实账本或删除流水的数据库降级**。若出现未决请求（`status_code IS NULL`），启动时由唯一实例 `Recover()` 收尾为 `503 execution_interrupted` 并退款，人工对账后再决定是否重试，禁止盲目重发。
