@@ -7,9 +7,10 @@ info:
     所有 /v1 请求使用网关虚拟密钥，客户端不得携带上游密钥。
     预扣 5 分。输入输出词元合计每 1000 个计 1 分，向上取整，补扣不透支。
     最终失败、取消或未报告用量时全额退款一次，已发出的真实调用仍占日额度。
-    Slice 5A 基线说明：本文件已冻结 5B–5E 计划启用的错误原因枚举、统计时间窗、
-    专用会话与熔断直备口径；各接口标注为“计划（Slice 5x）”的能力在当前版本尚未启用，
-    请勿提前当作线上已生效行为。公网模拟与私有真实实例分开部署、共用代码。
+    当前实现已启用：全站与来源地址签发限流、全站聊天与查询限流、UTC 30/90 天统计窗、
+    轻量余额查询、本地回环 JobLens 单次授权会话、双级在途并发控制以及默认开启的上游连接复用
+    （UPSTREAM_KEEP_ALIVE=true）。可选浅队列（CHAT_QUEUE_CAPACITY=0）与主备独立熔断
+    （CIRCUIT_BREAKER_ENABLED=false）默认关闭，按需显式开启。公网模拟与私有真实实例分开部署、共用代码。
 servers:
   - url: http://127.0.0.1:18080
     description: 本地默认端口，可通过 PORT 覆盖
@@ -442,12 +443,14 @@ components:
     RateLimited:
       description: |
         触发限流、日额度或并发保护，details.reason 使用固定枚举区分原因：
-        - global（已生效：当前仅限临时演示签发与临时演示会话聊天；计划 5B 扩至全部密钥与查询）
-        - rpm（已生效：单密钥分钟请求上限）
-        - daily_quota（已生效：UTC 日配额耗尽，次日恢复，请勿短间隔重试）
-        - ip（计划 5B：单来源地址签发限流）
-        - concurrency / queue_full / queue_timeout（计划 5D：并发闸门满、浅队列满、等位超时）
-        仅在明确未派发时视为零模型调用；Retry-After 仅作提示，不得触发自动重发。
+        - global（已启用：全站演示签发、聊天总闸及查询总闸）
+        - ip（已启用：单来源地址签发限流；可信代理未配置时忽略转发头）
+        - rpm（已启用：单密钥分钟请求上限或单密钥查询分钟上限）
+        - daily_quota（已启用：UTC 日配额耗尽，次日恢复，请勿短间隔重试）
+        - concurrency（已启用：鉴权、读/汇总或执行并发闸门已满）
+        - queue_full / queue_timeout（已实现，浅队列默认关闭：仅 CHAT_QUEUE_CAPACITY>0 且列入白名单的长期非流式密钥可排队）
+        仅在明确未派发（如 X-Gateway-Attempts: 0）时视为零模型调用；Retry-After 仅作展示建议，不得触发自动重发。
+        鉴权或过载早拒路径不补查余额，可能省略 X-Credits-Remaining 响应头。
       headers:
         X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
         X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
@@ -489,8 +492,8 @@ components:
     Unavailable:
       description: |
         依赖服务不可用或路由熔断开路，拒绝转发。
-        - 依赖异常（已生效：PostgreSQL/Redis 故障或启动中断，当前 details 为空对象，不得仅凭 503 推断未派发）
-        - circuit_open（已启用 Slice 5E，默认关闭：details.reason=circuit_open，单次授权主路开路或主备双开，零派发、零预扣，含 Retry-After 建议）
+        - 依赖异常（PostgreSQL/Redis 故障、鉴权或落库失败，details 通常为空对象，不得仅凭 503 推断未派发；X-Credits-Remaining 可能缺失）
+        - circuit_open（已实现，熔断默认关闭 CIRCUIT_BREAKER_ENABLED=false：details.reason=circuit_open，单次授权主路开路或主备双开，零派发、零预扣，不含 X-Credits-Remaining，含 Retry-After 建议）
       headers:
         X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
         X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }
@@ -545,8 +548,8 @@ components:
                   type: string
                   description: |
                     稳定原因标识（可选，开放字符串以兼容未来扩展）。
-                    429 已知值：global、ip（5B）、rpm、daily_quota、concurrency（5D）、queue_full（5D）、queue_timeout（5D）；
-                    503 已知值：circuit_open（5E）。客户端遇到未知原因须安全回退；服务端观测计数仅限固定枚举。
+                    429 已知值：global、ip、rpm、daily_quota、concurrency、queue_full（浅队列开启时）、queue_timeout（浅队列开启时）；
+                    503 已知值：circuit_open（熔断开启时）。客户端遇到未知原因须安全回退；服务端观测计数仅限固定枚举。
               additionalProperties: true
     ChatRequest:
       type: object

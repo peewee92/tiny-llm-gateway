@@ -351,3 +351,128 @@ func TestRequestIDRandFailureCountedOnceGAP05(t *testing.T) {
 		t.Fatalf("GAP-05 metric mismatch: unavail=%d skipped=%d unauth=%d", s.RejectServiceUnavailable, s.SkippedDispatch, s.RejectUnauthorized)
 	}
 }
+
+func TestAuthWarmKeysBypassMissSemAndColdBounded(t *testing.T) {
+	ctx := testContext(t)
+	s, cache := dependencies(t, ctx)
+	must(t, s.Init(ctx, testSeeds(t)))
+
+	// Create 10 warm keys + 2 cold keys (1 to hold missSem, 1 extra to prove bounded rejection).
+	warmTokens := make([]string, 10)
+	for i := range warmTokens {
+		tok := "warm-f5f05-" + randomID(t)
+		warmTokens[i] = tok
+		d := config.KeyHash(tok)
+		execSQL(t, ctx, s.DB, `INSERT INTO api_keys(name,key_hash,rpm_limit,on_quota_exceeded,credit_balance,max_attempts)
+			VALUES($1,$2,10,'reject',100,1)`, "warm-f5f05-"+randomID(t), d)
+		t.Cleanup(func() { cache.Del(context.Background(), authPrefix+d) })
+	}
+	coldHold := "cold-hold-" + randomID(t)
+	coldExtra := "cold-extra-" + randomID(t)
+	badCacheTok := "bad-cache-" + randomID(t)
+	for _, tok := range []string{coldHold, coldExtra, badCacheTok} {
+		d := config.KeyHash(tok)
+		execSQL(t, ctx, s.DB, `INSERT INTO api_keys(name,key_hash,rpm_limit,on_quota_exceeded,credit_balance,max_attempts)
+			VALUES($1,$2,10,'reject',100,1)`, "cold-f5f05-"+randomID(t), d)
+		t.Cleanup(func() { cache.Del(context.Background(), authPrefix+d) })
+	}
+
+	// Pre-warm the 10 warm tokens and verify invalid cache entry reloads from DB.
+	var lookups atomic.Int32
+	warmer := newAuthenticator(cache, func(lctx context.Context, h string) (store.Key, error) {
+		lookups.Add(1)
+		return s.LookupKey(lctx, h)
+	}, 32, 4)
+	for _, tok := range warmTokens {
+		if _, err := warmer.authenticate(ctx, http.Header{"Authorization": {"Bearer " + tok}}); err != nil {
+			t.Fatalf("warmup failed: %v", err)
+		}
+	}
+	// Inject corrupted JSON cache entry for badCacheTok -> must reload via lookup and succeed.
+	must(t, cache.Set(ctx, authPrefix+config.KeyHash(badCacheTok), `{"id":0}`, time.Minute).Err())
+	beforeBad := lookups.Load()
+	if _, err := warmer.authenticate(ctx, http.Header{"Authorization": {"Bearer " + badCacheTok}}); err != nil {
+		t.Fatalf("bad cache entry must reload from DB, got %v", err)
+	}
+	if lookups.Load() != beforeBad+1 {
+		t.Fatalf("expected bad cache entry to trigger 1 DB lookup, got %d", lookups.Load()-beforeBad)
+	}
+
+	// Now enforce gate=32, missSem=1; hold the single missSem slot with coldHold.
+	coldEntered := make(chan struct{}, 2)
+	releaseCold := make(chan struct{})
+	var pgCalls atomic.Int32
+	a := newAuthenticator(cache, func(lctx context.Context, h string) (store.Key, error) {
+		pgCalls.Add(1)
+		if h == config.KeyHash(coldHold) {
+			coldEntered <- struct{}{}
+			select {
+			case <-releaseCold:
+				return s.LookupKey(lctx, h)
+			case <-lctx.Done():
+				return store.Key{}, lctx.Err()
+			}
+		}
+		return s.LookupKey(lctx, h)
+	}, 32, 1)
+
+	holdCtx, cancelHold := context.WithCancel(ctx)
+	holdErr := make(chan error, 1)
+	go func() {
+		_, err := a.authenticate(holdCtx, http.Header{"Authorization": {"Bearer " + coldHold}})
+		holdErr <- err
+	}()
+	select {
+	case <-coldEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cold hold did not enter DB lookup")
+	}
+
+	// 1. All 10 distinct warm keys hit concurrently while missSem=1 is held by coldHold:
+	//    MUST all succeed with 0 errAuthBusy and 0 additional PG calls.
+	barrier := make(chan struct{})
+	warmErrs := make([]error, len(warmTokens))
+	var wg sync.WaitGroup
+	for i, tok := range warmTokens {
+		wg.Add(1)
+		go func(idx int, token string) {
+			defer wg.Done()
+			<-barrier
+			_, warmErrs[idx] = a.authenticate(ctx, http.Header{"Authorization": {"Bearer " + token}})
+		}(i, tok)
+	}
+	close(barrier)
+	wg.Wait()
+	for i, err := range warmErrs {
+		if err != nil {
+			t.Fatalf("warm key #%d failed while missSem occupied: %v", i, err)
+		}
+	}
+	if pgCalls.Load() != 1 {
+		t.Fatalf("expected 0 PG lookups for warm keys (total 1 for coldHold), got %d", pgCalls.Load())
+	}
+
+	// 2. An extra cold key MUST still be boundedly rejected with errAuthBusy.
+	if _, err := a.authenticate(ctx, http.Header{"Authorization": {"Bearer " + coldExtra}}); !errors.Is(err, errAuthBusy) {
+		t.Fatalf("expected extra cold key to hit errAuthBusy, got %v", err)
+	}
+
+	// 3. Waiter cancellation releases waiter without wedging missSem once DB lookup ends.
+	cancelHold()
+	if !errors.Is(<-holdErr, context.Canceled) {
+		t.Fatal("expected cold waiter context.Canceled")
+	}
+	close(releaseCold)
+	// Wait briefly for detached singleflight goroutine to release missSem, then coldExtra succeeds.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, err := a.authenticate(ctx, http.Header{"Authorization": {"Bearer " + coldExtra}})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errAuthBusy) || time.Now().After(deadline) {
+			t.Fatalf("missSem did not release after cold lookup exited: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

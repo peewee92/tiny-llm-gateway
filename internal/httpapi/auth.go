@@ -62,15 +62,9 @@ func (a *authenticator) authenticate(ctx context.Context, h http.Header) (store.
 	digest := config.KeyHash(token)
 	// Coalesce both cache reads and database misses under an independent 2s
 	// context so the first waiter cancelling never aborts other waiters.
+	// Acquire missSem only when falling through to PostgreSQL (cache miss or
+	// invalid cache entry) so warm Redis hits are never blocked by cold misses.
 	result := a.group.DoChan(digest, func() (any, error) {
-		if a.missSem != nil {
-			select {
-			case a.missSem <- struct{}{}:
-				defer func() { <-a.missSem }()
-			default:
-				return nil, errAuthBusy
-			}
-		}
 		lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		name := authPrefix + digest
@@ -89,6 +83,14 @@ func (a *authenticator) authenticate(ctx context.Context, h http.Header) (store.
 			// Invalid entries must never authorize a request; reload from the source.
 		} else if !errors.Is(err, redis.Nil) {
 			return nil, err
+		}
+		if a.missSem != nil {
+			select {
+			case a.missSem <- struct{}{}:
+				defer func() { <-a.missSem }()
+			default:
+				return nil, errAuthBusy
+			}
 		}
 		key, err := a.lookup(lookupCtx, digest)
 		if err != nil {
