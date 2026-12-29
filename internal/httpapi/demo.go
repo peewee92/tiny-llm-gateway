@@ -21,9 +21,10 @@ func NewDemo(s *store.Store, cache *redis.Client) http.Handler {
 }
 
 func newDemo(s *store.Store, cache *redis.Client, prefix string) http.Handler {
+	m := &Metrics{}
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: prefix},
-		filter: moderation.FromEnv(), mock: true, primary: demoAttempt, fallback: demoAttempt}
-	return newHandler(s, cache, p.serve, p.demoRoutes)
+		filter: moderation.FromEnv(), mock: true, primary: demoAttempt, fallback: demoAttempt, metrics: m}
+	return newHandler(s, cache, m, p.serve, p.demoRoutes)
 }
 
 func (p *pipeline) demoRoutes(mux *http.ServeMux) {
@@ -58,6 +59,7 @@ func (p *pipeline) createDemo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
+		p.metrics.recordDemoIssueGlobal()
 		w.Header().Set("Retry-After", "60")
 		failureDetails(w, 429, "rate_limited", "演示站签发会话过多。", map[string]string{"reason": "global"})
 		return

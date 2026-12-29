@@ -34,15 +34,17 @@ type pipeline struct {
 	mock              bool
 	primary, fallback attempt
 	send              func(context.Context, dispatch) store.Outcome
+	metrics           *Metrics
 }
 
 type attempt func(context.Context, dispatch, func([]byte) error) (store.Outcome, error)
 
 type result struct {
 	store.Outcome
-	reason   string
-	replay   bool
-	streamed bool
+	reason     string
+	replay     bool
+	streamed   bool
+	dispatched bool
 }
 
 func failed(status int, code string) result {
@@ -62,6 +64,8 @@ func replayResult(replay *store.Replay, err error) result {
 }
 
 func (p *pipeline) serve(w http.ResponseWriter, r *http.Request, key store.Key) {
+	leave := p.metrics.enterChat()
+	defer leave()
 	h := w.Header()
 	h.Set("X-Gateway-Upstream", "none")
 	h.Set("X-Gateway-Attempts", "0")
@@ -70,6 +74,7 @@ func (p *pipeline) serve(w http.ResponseWriter, r *http.Request, key store.Key) 
 		h.Set("X-Gateway-Mode", "mock")
 	}
 	out := p.execute(w, r, key)
+	p.metrics.recordChatResult(out, r.Context().Err() != nil)
 	if out.streamed {
 		if out.Status == 200 && r.Context().Err() == nil {
 			_ = writeEvent(w, []byte("[DONE]"))
@@ -182,6 +187,7 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		clean, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer stop()
 		if err := ticket.Release(clean); err != nil {
+			p.metrics.recordQuotaReleaseFailed()
 			slog.Warn("quota_release_failed", "request_id", row.ID)
 		}
 	}()
@@ -216,13 +222,25 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		return replayResult(replay, err)
 	}
 
+	held := false
+	var cancelObservedAt time.Time
+	observeCancel := func() {
+		if cancelObservedAt.IsZero() {
+			cancelObservedAt = time.Now()
+		}
+	}
 	finish := func(out result) result {
 		clean, stop := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
 		defer stop()
 		out.LatencyMS = time.Since(start).Milliseconds()
-		if _, err := p.store.Complete(clean, key.ID, row.ID, out.Outcome); err != nil {
+		out.dispatched = sent
+		settlement, err := p.store.Complete(clean, key.ID, row.ID, out.Outcome)
+		p.metrics.recordComplete(settlement, held, free, out.Outcome, err, cancelObservedAt)
+		if err != nil {
 			slog.Error("request_completion_failed", "request_id", row.ID)
-			return unavailableResult()
+			res := unavailableResult()
+			res.dispatched = sent
+			return res
 		}
 		return out
 	}
@@ -235,6 +253,7 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		if err != nil {
 			return finish(unavailableResult())
 		}
+		held = true
 	}
 	now := time.Now()
 	if !free && ticket.Confirm(ctx, now) != nil {
@@ -243,6 +262,7 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 	if err := p.store.MarkDispatch(ctx, key.ID, row.ID, 1, now, p.mock, free); err != nil {
 		return finish(unavailableResult())
 	}
+	p.metrics.recordDispatch(1, p.mock, free)
 	sent = true
 	cancel() // The admission deadline must never truncate an upstream stream.
 	h.Set("X-Gateway-Attempts", "1")
@@ -266,6 +286,7 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 			defer wait.Stop()
 			select {
 			case <-r.Context().Done():
+				observeCancel()
 				return r.Context().Err()
 			case <-wait.C:
 			}
@@ -279,6 +300,7 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		}
 		err := writeEvent(w, data)
 		if err != nil {
+			observeCancel()
 			disconnected = true
 		}
 		return err
@@ -317,6 +339,7 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 		ans := result{Outcome: out}
 		switch {
 		case disconnected || r.Context().Err() != nil:
+			observeCancel()
 			ans = failed(499, "cancelled")
 		case upstreamErr != nil:
 			ans = failed(502, "upstream_error")
@@ -327,6 +350,7 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 	}
 	out := p.send(r.Context(), d)
 	if r.Context().Err() != nil {
+		observeCancel()
 		return finish(failed(499, "cancelled"))
 	}
 	if out.Status != 200 || !json.Valid(out.Body) || (out.Usage != nil && (out.Usage.Prompt < 0 || out.Usage.Completion < 0)) {
@@ -354,6 +378,7 @@ func (p *pipeline) reserveFallback(ctx context.Context, key store.Key, id string
 		clean, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer stop()
 		if e := ticket.Release(clean); e != nil {
+			p.metrics.recordQuotaReleaseFailed()
 			slog.Warn("quota_release_failed", "request_id", id)
 		}
 		if errors.Is(err, store.ErrDispatchDenied) {
@@ -361,6 +386,7 @@ func (p *pipeline) reserveFallback(ctx context.Context, key store.Key, id string
 		}
 		return false, err
 	}
+	p.metrics.recordDispatch(2, p.mock, false)
 	return true, nil
 }
 

@@ -104,11 +104,26 @@ func run(ctx context.Context, port string) error {
 	maintenance, stop := context.WithCancel(ctx)
 	defer stop()
 	go purgeReplays(maintenance, s)
+	var handler http.Handler
 	if remote != nil {
 		localConsole := bind == "127.0.0.1" && os.Getenv("MOCK_LOCAL_CONSOLE") == "1"
-		return serve(ctx, ln, httpapi.NewChat(s, cache, mock, localConsole, remote, fallback))
+		handler = httpapi.NewChat(s, cache, mock, localConsole, remote, fallback)
+	} else {
+		handler = httpapi.NewDemo(s, cache)
 	}
-	return serve(ctx, ln, httpapi.NewDemo(s, cache))
+	if obs, ok := handler.(httpapi.ObservedHandler); ok {
+		interval, enabled, err := httpapi.ParseMetricsInterval(os.Getenv("METRICS_SUMMARY_INTERVAL"))
+		if err != nil {
+			slog.Warn("metrics_summary_disabled", "reason", "invalid_interval")
+		} else if enabled {
+			done := httpapi.StartMetricsSummary(maintenance, db, obs.Metrics, interval)
+			defer func() {
+				stop()
+				<-done
+			}()
+		}
+	}
+	return serve(ctx, ln, handler)
 }
 
 func upstreams() (primary, fallback *upstream.Client, mock bool, err error) {

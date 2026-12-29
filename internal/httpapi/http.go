@@ -20,21 +20,23 @@ import (
 )
 
 type api struct {
-	store *store.Store
-	auth  authenticator
+	store   *store.Store
+	auth    authenticator
+	metrics *Metrics
 }
 
 var traceID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 func New(s *store.Store, cache *redis.Client) http.Handler {
-	return newHandler(s, cache, nil)
+	return newHandler(s, cache, &Metrics{}, nil)
 }
 
 // NewChat wires an operator-configured upstream. Mock and real accounting
 // remain disjoint, and secrets are owned by the upstream clients.
 func NewChat(s *store.Store, cache *redis.Client, mock, localConsole bool, primary, fallback *upstream.Client) http.Handler {
+	m := &Metrics{}
 	p := &pipeline{store: s, guard: &ratelimit.Guard{Redis: cache, Store: s, Prefix: "tiny:quota:v1"},
-		filter: moderation.FromEnv(), mock: mock, primary: remoteAttempt(primary), fallback: remoteAttempt(fallback)}
+		filter: moderation.FromEnv(), mock: mock, primary: remoteAttempt(primary), fallback: remoteAttempt(fallback), metrics: m}
 	if mock && localConsole {
 		send := p.primary
 		p.primary = func(ctx context.Context, d dispatch, emit func([]byte) error) (store.Outcome, error) {
@@ -43,9 +45,9 @@ func NewChat(s *store.Store, cache *redis.Client, mock, localConsole bool, prima
 			}
 			return send(ctx, d, emit)
 		}
-		return newHandler(s, cache, p.serve, p.demoRoutes)
+		return newHandler(s, cache, m, p.serve, p.demoRoutes)
 	}
-	return newHandler(s, cache, p.serve)
+	return newHandler(s, cache, m, p.serve)
 }
 
 func remoteAttempt(client *upstream.Client) attempt {
@@ -71,8 +73,11 @@ func remoteAttempt(client *upstream.Client) attempt {
 }
 
 // The chat route is installed only when an upstream has been supplied.
-func newHandler(s *store.Store, cache *redis.Client, chat protectedHandler, extra ...func(*http.ServeMux)) http.Handler {
-	a := &api{store: s, auth: authenticator{redis: cache, lookup: s.LookupKey}}
+func newHandler(s *store.Store, cache *redis.Client, metrics *Metrics, chat protectedHandler, extra ...func(*http.ServeMux)) http.Handler {
+	if metrics == nil {
+		metrics = &Metrics{}
+	}
+	a := &api{store: s, auth: authenticator{redis: cache, lookup: s.LookupKey}, metrics: metrics}
 	mux := http.NewServeMux()
 	get := func(path string, handle http.HandlerFunc) {
 		mux.HandleFunc("GET "+path, handle)
@@ -95,20 +100,23 @@ func newHandler(s *store.Store, cache *redis.Client, chat protectedHandler, extr
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		failure(w, 404, "not_found", "接口不存在。")
 	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := r.Header.Get("X-Request-Id")
-		if !traceID.MatchString(id) {
-			var buf [16]byte
-			if _, err := rand.Read(buf[:]); err != nil {
-				unavailable(w)
-				return
+	return ObservedHandler{
+		Metrics: metrics,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := r.Header.Get("X-Request-Id")
+			if !traceID.MatchString(id) {
+				var buf [16]byte
+				if _, err := rand.Read(buf[:]); err != nil {
+					unavailable(w)
+					return
+				}
+				id = hex.EncodeToString(buf[:])
 			}
-			id = hex.EncodeToString(buf[:])
-		}
-		w.Header().Set("X-Request-Id", id)
-		w.Header().Set("Cache-Control", "no-store")
-		mux.ServeHTTP(w, r)
-	})
+			w.Header().Set("X-Request-Id", id)
+			w.Header().Set("Cache-Control", "no-store")
+			mux.ServeHTTP(w, r)
+		}),
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -156,11 +164,13 @@ func (a *api) authorized(next protectedHandler) http.HandlerFunc {
 		defer cancel()
 		key, err := a.auth.authenticate(ctx, r.Header)
 		if errors.Is(err, sql.ErrNoRows) {
+			a.metrics.recordAuthRejected(http.StatusUnauthorized)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			failure(w, 401, "unauthorized", "虚拟密钥无效或已停用。")
 			return
 		}
 		if err != nil {
+			a.metrics.recordAuthRejected(http.StatusServiceUnavailable)
 			unavailable(w)
 			return
 		}
