@@ -76,6 +76,7 @@ curl -fsS "$BASE/v1/credits/ledger" -H "Authorization: Bearer $KEY" |
 
 - **第一次联调：**跟着 [JobLens 模拟联调指南](docs/joblens-integration.md) 克隆两个项目。脚本启动 JobLens 实际 HTTP 后端，用合成岗位走「导入 → 授权一次 → 解析 → 核对原文 → 查账」。不改 JobLens 业务代码、不读个人库、不调用真实模型。
 - **已有兼容配置：**本地后端使用 OpenAI Chat Completions、网关虚拟密钥以及上游支持结构化输出的模型，`OPENAI_BASE_URL` 指向网关的 `/v1`。公网模拟调试台只返回固定模拟文本，不能代替 JobLens 的结构化岗位解析。
+- **在线体验 JobLens：**[JobLens 公开演示](https://joblens-demo-web.vercel.app/sample)（无需登录、合成样例、禁用真实模型与公开 BYOK；进度随会话过期或服务重启重置）；个人资料与自备模型请前往 [JobLens 私有工作区（需登录）](https://joblens-agent.vercel.app/)。
 - **反向入口：**[JobLens README 的网关联调说明](https://github.com/peewee92/JobLens-Agent#本地模型网关联调)也指回本仓库和复现指南。
 
 ## 工作方式
