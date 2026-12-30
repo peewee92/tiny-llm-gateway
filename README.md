@@ -33,7 +33,11 @@ curl -fsS http://127.0.0.1:18080/readyz
 
 ## 操作演示
 
-**[观看已发布的完整网页实操（`demo-walkthrough-v2`，MP4）](https://github.com/peewee92/tiny-llm-gateway/releases/download/demo-walkthrough-v2/tiny-llm-gateway-browser-walkthrough.mp4)**：克隆并启动网关 → 在调试台发送请求 → 在 JobLens 网页导入脱敏岗位并授权解析一次 → 对照岗位原文与返回证据 → 返回同一网关会话核对积分。全程只用本机模拟模型，不展示密钥。*注：该链接对应已发布的 `demo-walkthrough-v2` 录像；最新本地分支已补充 `purpose=joblens` 专用会话、批量 `/jobs` 网关开关、普通 `503` 批次停止与告警间距优化，新版演示录像将在发布前另行上传替换。*[按步骤复现](docs/joblens-integration.md)。
+https://github.com/user-attachments/assets/c1277cd2-24b9-46fa-bd58-3ce4910733e3
+
+**60 秒网页实操：从启动网关到核对积分**（[独立播放存档页](https://github.com/peewee92/tiny-llm-gateway/issues/1) · [MP4 下载备档 `demo-walkthrough-v3`](https://github.com/peewee92/tiny-llm-gateway/releases/tag/demo-walkthrough-v3) · [按步骤复现](docs/joblens-integration.md)）
+
+先在调试台试发一条模拟请求（会话 A：`100 → 99`），再为 JobLens 新建单次授权会话 B（`100`）；导入脱敏岗位并授权解析一次，逐字核对原文证据，再回到会话 B 查看积分流水（预扣 5 分、返还 3 分，`100 → 98`）。全程仅使用本机模拟模型与脱敏岗位，不展示密钥。片头的 `candidate`、`review.patch`、`start-mock` 为录制环境辅助工具，不是克隆后需执行的命令。*注：本片录制于 RC2 本地候选正常流程；后续 RC4.1 关于慢缓存回源、上游 `408`/`upstream_timeout` 批次停止与回执字段范围限制由自动化测试覆盖。*
 
 | 操作 | 看哪里 |
 | --- | --- |
