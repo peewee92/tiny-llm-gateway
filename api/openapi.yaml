@@ -96,7 +96,7 @@ paths:
         不尝试再发 HTTP 状态码。已输出的流不重试。
         已启用（Slice 5D）：全局/单密钥在途并发上限（429 concurrency）及默认关闭的可选浅队列（429 queue_full / queue_timeout），
         仅允许经 CHAT_QUEUE_ALLOWED_KEY_IDS 显式指定的长期非流式评测密钥排队，流式与临时会话永不排队。
-        已启用（Slice 5E）：增加默认关闭的连接复用配置与主备独立熔断器（CIRCUIT_BREAKER_ENABLED）；
+        已启用（Slice 5E）：上游连接复用默认开启（UPSTREAM_KEEP_ALIVE=true），主备独立熔断器默认关闭（CIRCUIT_BREAKER_ENABLED=false）；
         单次授权主路开路直接返回 503 circuit_open（零派发、零预扣）；
         双次策略主开备可用时可直走备用（记 attempts=1、upstream_used=fallback，计一次日配额，禁止再切）。
       parameters:
@@ -472,7 +472,7 @@ components:
               request_id: req_001
               details: {}
     UpstreamError:
-      description: 上游服务未能完成请求。
+      description: 上游服务未能完成请求。若上游明确返回 HTTP 408，网关保持 502 并设置 error.details.reason=upstream_timeout；其他 502 不据此推断超时。
       headers:
         X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
         X-Gateway-Upstream: { $ref: '#/components/headers/X-Gateway-Upstream' }

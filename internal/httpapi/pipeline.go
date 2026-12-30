@@ -491,6 +491,11 @@ func (p *pipeline) execute(w http.ResponseWriter, r *http.Request, key store.Key
 			ans = failed(499, "cancelled")
 		case upstreamErr != nil:
 			ans = failed(502, "upstream_error")
+			// Preserve the gateway status while distinguishing an explicit upstream 408.
+			var status upstream.StatusError
+			if errors.As(upstreamErr, &status) && status == http.StatusRequestTimeout {
+				ans.reason = "upstream_timeout"
+			}
 		}
 		ans = finish(ans)
 		ans.streamed = streamed

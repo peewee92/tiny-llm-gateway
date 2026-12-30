@@ -16,3 +16,6 @@ button{font:inherit;cursor:pointer;background:#283954;color:#edf3fb;border:1px s
 button.primary{background:#88efca;color:#0b2b24;border-color:#88efca;font-weight:700}
 button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,textarea:focus-visible{outline:2px solid #88efca;outline-offset:2px}
 #status{min-height:1.6rem;color:#cff9ef}
+
+#mode{text-wrap:balance}
+.balance>div:nth-child(2){flex-basis:12rem}

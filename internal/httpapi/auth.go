@@ -84,15 +84,7 @@ func (a *authenticator) authenticate(ctx context.Context, h http.Header) (store.
 		} else if !errors.Is(err, redis.Nil) {
 			return nil, err
 		}
-		if a.missSem != nil {
-			select {
-			case a.missSem <- struct{}{}:
-				defer func() { <-a.missSem }()
-			default:
-				return nil, errAuthBusy
-			}
-		}
-		key, err := a.lookup(lookupCtx, digest)
+		key, err := a.lookupBounded(lookupCtx, digest)
 		if err != nil {
 			return nil, err
 		}
@@ -121,4 +113,17 @@ func (a *authenticator) authenticate(ctx context.Context, h http.Header) (store.
 		}
 		return res.Val.(store.Key), nil
 	}
+}
+
+// Release the database slot before the Redis fill; singleflight still covers both.
+func (a *authenticator) lookupBounded(ctx context.Context, digest string) (store.Key, error) {
+	if a.missSem != nil {
+		select {
+		case a.missSem <- struct{}{}:
+			defer func() { <-a.missSem }()
+		default:
+			return store.Key{}, errAuthBusy
+		}
+	}
+	return a.lookup(ctx, digest)
 }

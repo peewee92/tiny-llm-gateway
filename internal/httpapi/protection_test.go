@@ -476,3 +476,60 @@ func TestAuthWarmKeysBypassMissSemAndColdBounded(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+type delayedSet struct {
+	key     string
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h delayedSet) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h delayedSet) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h delayedSet) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, c redis.Cmder) error {
+		if c.Name() == "set" && c.Args()[1] == h.key {
+			close(h.entered)
+			select {
+			case <-h.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return next(ctx, c)
+	}
+}
+
+func TestAuthSlowCacheFillDoesNotReserveLookupSlot(t *testing.T) {
+	ctx := testContext(t)
+	_, cache := dependencies(t, ctx)
+	token := randomID(t)
+	h := delayedSet{authPrefix + config.KeyHash(token), make(chan struct{}), make(chan struct{})}
+	cache.AddHook(h)
+
+	a := newAuthenticator(cache, func(context.Context, string) (store.Key, error) {
+		return store.Key{ID: 1, RPMLimit: 10, MaxAttempts: 1, OnQuotaExceeded: "reject"}, nil
+	}, 32, 1)
+	run := func(tok string) error {
+		_, err := a.authenticate(ctx, http.Header{"Authorization": {"Bearer " + tok}})
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- run(token) }()
+	select {
+	case <-h.entered:
+	case err := <-done:
+		t.Fatalf("first lookup returned early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no fill")
+	}
+	err := run(randomID(t))
+	close(h.release)
+	if first := <-done; first != nil {
+		t.Fatal(first)
+	}
+	if err != nil {
+		t.Fatalf("second cold key blocked by SET: %v", err)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"tiny-llm-gateway/internal/moderation"
 	"tiny-llm-gateway/internal/ratelimit"
 	"tiny-llm-gateway/internal/store"
+	"tiny-llm-gateway/internal/upstream"
 )
 
 const sample = `{"model":"test","messages":[{"role":"user","content":"abc"}]}`
@@ -275,4 +276,19 @@ func TestRefundPaths(t *testing.T) {
 		scalar(t, f.ctx, f.p.store.DB, "SELECT count(*) FROM credit_ledger WHERE entry_type='refund'") != 3 {
 		t.Fatal("bad refund")
 	}
+}
+
+func TestExplicitUpstreamTimeoutReason(t *testing.T) {
+	f := fixture(t, 100, 5, 10, false)
+	for _, status := range []int{408, 400, 502} {
+		f.p.primary = func(context.Context, dispatch, func([]byte) error) (store.Outcome, error) {
+			f.calls.Add(1)
+			return store.Outcome{}, upstream.StatusError(status)
+		}
+		w := f.expect(t, sample, fmt.Sprint(status), 502, "upstream_error")
+		if strings.Contains(w.Body.String(), "upstream_timeout") != (status == 408) {
+			t.Fatalf("status %d: %s", status, w.Body.String())
+		}
+	}
+	f.check(t, 3, 10, 6)
 }
